@@ -20,13 +20,13 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 - Enables the **ARM926EJ-S CP15 MMU** (`TTBR = 0x043C_0000`, 1 MiB sections + 2-level coarse/fine pages, Base Restored Abort Model)
 - Runs demand-paged **ZIPDEC** hardware LZMA decompression (**`zip_decodes = 2,174`**)
 - Emits its first **UART0** HDLC diagnostic frame
-- Renders the official **itel boot logo**, full colorful **animated itel boot sequence** (`310` colors), and alpha-blended **`OSD1` top status bar** (Dual **SIM1/SIM2**, blue **`BT`**, green **battery** icon) driven by real **`LCDC` frame-end IRQs** (`INTC0` bit 22, `104` refreshes)
-- Completes Bluetooth/CP2 HCI init over SHM2 (`0xFCA1`, `0x0C03`, `0x1005`, `0x0C33`, ...), releases `Mutex_Stack`, clears AHB DMA channel pause handshakes (`0x2010_1000..=0x2010_1FC0`), and runs `T_P_APP` (`runs = 155`)
-- Runs assert-free across **`136M+` active steps** (`140 s` simulated) with **`735` IRQs** (`TIM0`, `LCDC`, `DSP`, `BT/CP2 IPC`, `PMIC RTC`), **`636` `WFI` idle fast-forwards**, and **`unhandled_mmio = 0`**
+- Renders the **full composited MOCOR Home Screen** (`mocor_home_complete.png`: **`00:00`**, **`01/01/2021 FRI`**, **`1/2 Insert SIM`**, **`Menu / Contacts`**, Dual **SIM1/SIM2**, blue **`BT`**, green **battery** over the pink/yellow/green/blue **itel** wallpaper!) plus the official boot logo and colorful animation (`310` colors), driven by real **`LCDC` frame-end IRQs** (`INTC0` bit 22, `104` refreshes)
+- Completes Bluetooth/CP2 HCI init over SHM2 (`0xFCA1`, `0x0C03`, `0x1005`, `0x0C33`, ...), releases `Mutex_Stack`, clears AHB DMA channel pause handshakes (`0x2010_1000..=0x2010_1FC0`), and runs `T_P_APP` (`runs = 167+`, idle on `Q_P_APP`)
+- Runs assert-free across **`136M+` active steps** (`140 s` simulated) with **`735` IRQs**, **`636` `WFI` idle fast-forwards**, and **`unhandled_mmio = 0`**
 
 **Still WIP (Stage 2):**
-- Inspecting MOCOR's keypad ISR (`0x0000_BB99`, `INTC0` bit 9) so injected keypresses clear `KPD_INT_RAW` and open menus past refresh `#104`
-- Draining `Q_P_LAYER1` (`40 / 40` overflow at `t = 140.04 s` because `T_P_LAYER1` waits on unemulated GSM DSP/TDMA baseband interrupts) and advancing into the interactive home screen / clock
+- Moving `Keypad` IRQ from `INTC0` bit 9 (which disassembly of `0x0000_BB99` proved is `TIM5`) to the true SC6531E `KEYPAD` `INTC0` line so `Menu` (`Z`) / `Contacts` (`X`) open menus live
+- Draining `Q_P_LAYER1` (`40 / 40` overflow at `t = 140.04 s` because `T_P_LAYER1` waits on unemulated GSM DSP/TDMA baseband interrupts)
 - Audio codec / speaker output
 - Live GUI cold-boot polish for stock `flash.bin` (headless `--recon` is the primary Stage 2 bring-up loop)
 
@@ -83,7 +83,7 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 Requires Rust (2024 edition) with cached offline dependencies (`eframe`/`egui` 0.27.2; `serde`/`serde_json` for optional dev tests).
 
 ```bash
-# Run the full test suite (70 unit & integration tests)
+# Run the full test suite (71 unit & integration tests)
 cargo test --offline
 
 # Build the optimized release binary

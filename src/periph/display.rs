@@ -314,6 +314,7 @@ pub struct Lcdc {
     irq_en: u32,
     irq_raw: u32,
     pub last_refresh: Option<LcdcRefresh>,
+    pub has_composited_frame: bool,
 }
 
 /// Pixel format for an SC6531E `LCDC` `OSD1` layer (`+0x50`).
@@ -464,9 +465,18 @@ impl Lcdc {
                     let pos = *self.regs.get(&0x34).unwrap_or(&0);
                     let dst_x = (pos & 0xFFFF) as usize;
                     let dst_y = ((pos >> 16) & 0xFFFF) as usize;
+                    let img_is_full_argb_base = (img_ctrl & 1) == 0
+                        && (img_ctrl & 0x30) == 0x10
+                        && osd1.is_some_and(|o| {
+                            o.format == OsdFormat::Argb8888
+                                && o.dst_x == 0
+                                && o.dst_y == 0
+                                && o.width >= disp_w
+                                && o.height >= disp_h
+                        });
                     LcdcRefresh {
                         bg_color,
-                        layer_enabled: (img_ctrl & 1) != 0,
+                        layer_enabled: (img_ctrl & 1) != 0 || img_is_full_argb_base,
                         disp_w,
                         disp_h,
                         base_addr,

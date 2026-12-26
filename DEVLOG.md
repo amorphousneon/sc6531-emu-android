@@ -220,3 +220,16 @@ Disassembling `0x0827_32A0..0x0827_3354`, `0x0807_522E`/`0x0807_5254`, and the S
 - **Root cause:** `EmulatorApp::new()` in `src/ui/mod.rs` unconditionally enabled wall-clock realtime `SYST_VALUE` (`bus.timer.set_realtime_syst(true)`) even for Stage 2 (`--flash` only), overwriting `SYST_VALUE` every 4,096 steps while `TIM0` jumped ahead on `WFI` fast-forwards — and never locked `syst_cycles_per_ms = 208_000` on first `WFI` like `src/main.rs` does. That `SYST` ↔ `TIM0` desync caused non-deterministic flickering / `0 → 25 FPS → 0 FPS` timing across live GUI runs.
 - **Fix (`src/ui/mod.rs`, `src/main.rs`):** Added `realtime_syst: bool` (`args.bin.is_some()`) via `EmulatorApp::with_syst_mode` and `ui::run(cpu, bus, realtime_syst)`. Stage 1 (`--bin`) keeps wall-clock realtime `SYST_VALUE` unchanged; Stage 2 (`--flash` only) keeps cycle-driven `SYST_VALUE` and locks `syst_cycles_per_ms = 208_000` on first `WFI`, matching `--recon` deterministically.
 - **Verified:** `cargo test --offline` **70/70 passed**, `cargo build --offline --release` clean (**0 warnings**).
+
+### 25. FULL MOCOR Home Screen Locked (`00:00`, `01/01/2021 FRI`, `Insert SIM`, `Menu / Contacts` + Status Bar!)
+- **Root cause of the home screen flash & overwrite (`COMMIT #08..#13`):**
+  - `COMMIT #08` (`step = 82,822,620`): `IMG0` (`+0x20 = 0x4250`, bit 0 = 0) pointed at **`0x040D_D400`** (the vibrant pink/yellow/green/blue `itel` wallpaper, `157` colors), with `OSD1` (`+0x50 = 0x0030`) pointing at **`0x041F_6C00`** (full-screen ARGB8888 text: `00:00`, `01/01/2021 FRI`, `1 Insert SIM`, `2 Insert SIM`, `Menu / Contacts`).
+  - `COMMIT #09/#11`: Partial `128×18` `OSD1` status-bar overlays (`0x042A_0300`, `0x0429_B100`) arrived with `IMG0` (`bit 0 = 1`) still pointing at the stale red logo (`0x040D_3300`).
+  - `COMMIT #13`: Final self-flip (`IMG0 == OSD1 == 0x040D_3300` RGB565) assumed hardware writeback into `0x040D_3300`, which isn't written back yet — overwriting the screen with the stale red logo.
+- **Fix (`src/periph/display.rs`, `src/bus/sc6531e.rs`):**
+  - Composite `IMG0` (`img_ctrl & 0x30 == 0x10`) underneath full-screen `OSD1` ARGB8888 overlays.
+  - Preserve the existing framebuffer on partial `OSD1` ARGB8888 overlays even when `IMG0` bit 0 is set.
+  - Keep `has_composited_frame` across redundant RGB565 self-flips (`IMG0 == OSD1`).
+  - Added regression test `lcdc_img0_4250_plus_full_osd1_argb8888_composites_wallpaper_and_partial_bar` (**`71/71` tests pass**, `0` warnings).
+- **Result (`mocor_home_complete.png`):** Steady-state **`128×160`**, **`18,253 / 20,480`** non-black px, **`148`** unique colors — **Dual SIM 1/2 (`!`), blue `BT`, green battery, `00:00`, `01/01/2021 FRI`, `1 Insert SIM`, `2 Insert SIM`, `Menu / Contacts`** over the vibrant **pink/yellow/green/blue `itel` wallpaper**!
+- **`0x0000_BB99` discovery:** Disassembling `0x0000_BB98..0x0000_BC0C` proved **`INTC0` bit 9 (`0x0000_BB99`) is `TIM5`, NOT `KEYPAD`**! Next step: find the true `KEYPAD` `INTC0` bit from `0x8700_0000` driver init so `Z` (`Menu`) / `X` (`Contacts`) open the menus live!

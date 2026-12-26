@@ -487,17 +487,29 @@ impl Sc6531eBus {
         self.display.gc9106.set_dims(fb_w, fb_h);
 
         let total = fb_w * fb_h;
-        let is_partial_osd1 = !r.layer_enabled
+        let is_partial_osd1 = r.osd1.is_some_and(|o| {
+            o.format == crate::periph::display::OsdFormat::Argb8888
+                && (o.dst_x > 0 || o.dst_y > 0 || o.width < fb_w || o.height < fb_h)
+        });
+        let is_redundant_self_flip = !r.layer_enabled
             && r.osd1.is_some_and(|o| {
-                o.dst_x > 0 || o.dst_y > 0 || o.width < fb_w || o.height < fb_h
+                o.format == crate::periph::display::OsdFormat::Rgb565
+                    && o.base_addr == r.base_addr
             });
+
+        // If MOCOR flips its un-written-back composite target (IMG0 == OSD1 RGB565), keep
+        // the already-composited framebuffer instead of reverting to the stale boot logo.
+        if is_redundant_self_flip && self.display.lcdc.has_composited_frame {
+            self.display.refreshed = true;
+            return;
+        }
 
         // Clear full active panel to bg_color unless this is a partial OSD1 overlay refresh
         // (e.g. a 128×18 status bar), which must preserve existing pixels outside its rect.
         if !is_partial_osd1 {
             self.display.gc9106.framebuffer[..total].fill(r.bg_color);
         }
-        if r.layer_enabled {
+        if r.layer_enabled && !is_partial_osd1 {
             for y in 0..r.height {
                 let dy = r.dst_y + y;
                 if dy >= fb_h {
@@ -567,6 +579,9 @@ impl Sc6531eBus {
                     }
                 }
             }
+        }
+        if r.layer_enabled && r.osd1.is_some_and(|o| o.format == crate::periph::display::OsdFormat::Argb8888) {
+            self.display.lcdc.has_composited_frame = true;
         }
         self.display.refreshed = true;
     }

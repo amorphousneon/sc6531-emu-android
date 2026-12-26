@@ -11,7 +11,7 @@ Read this before modifying `sc6531e-emu`. These rules prevent regressions across
    - Always pass `--offline` to Cargo:
      - `cargo test --offline`
      - `cargo build --offline --release`
-   - Every turn must end with **0 warnings** and **all tests passing** (currently `70/70`: 15 lib, 10 `armv5te`, 44 `sc6531e_bus`, 1 `single_step`).
+   - Every turn must end with **0 warnings** and **all tests passing** (currently `71/71`: 15 lib, 10 `armv5te`, 45 `sc6531e_bus`, 1 `single_step`).
 
 2. **Protect External Files & Read-Only References:**
    - `/mnt/hdd/nokia105-emu` is a **strictly read-only** hardware reference. Never modify it and never copy proprietary assets from it.
@@ -51,10 +51,9 @@ Read this before modifying `sc6531e-emu`. These rules prevent regressions across
 
 ## Immediate Next Mission
 
-Stage 2 now renders the **live composited MOCOR UI** (`comp_r104.png`: Dual **SIM1/SIM2**, blue **`BT`**, green **battery** icon alpha-blended over the red/white **itel** screen!) with `LCDC` `OSD1` RGB565/ARGB8888 compositing, `unhandled_mmio = 0`, and **`69/69` tests green**:
+Stage 2 now renders the **COMPLETE, LOCKED MOCOR Home Screen** (`mocor_home_complete.png`: **`00:00`**, **`01/01/2021 FRI`**, **`1/2 Insert SIM`**, **`Menu / Contacts`**, Dual **SIM1/SIM2**, blue **`BT`**, green **battery** over the vibrant pink/yellow/green/blue `itel` wallpaper!) with `unhandled_mmio = 0` and **`71/71` tests green**:
 - **Latest verified state (`zip_decodes = 2,174`, `unhandled_mmio = 0`, `735` IRQs):**
-  - Refresh `#97` (`t = 13.67 s`, `comp_r97.png`): `20,480 / 20,480` non-black, `77` colors (**itel** logo).
-  - Refresh `#104` (`t = 13.68 s`, `comp_r104.png`): `20,344 / 20,480` non-black, `84` colors (Dual SIM `!`, blue `BT`, green battery over **itel** screen).
-  - UI threads are **healthy & idle**: `T_P_APP` (`0x0408_28A0`, `runs = 167`) on `"Q_P_APP"` (`0x0408_295C`) and `T_LCD` (`0x0428_6800`, `runs = 149`) on `"LCD TASK SEMAPHORE"`. Injecting a test keypress + `INTC0` bit 9 woke `T_P_APP` (`runs: 167 → 217`).
-  - The `t = 140.04 s` assert (`threadx_os.c:682`, `TX_QUEUE_FULL`) is **`Q_P_LAYER1` (`0x0409_9EE4`, `40 / 40`)**, because GSM baseband task **`T_P_LAYER1` (`0x0409_9E28`, `runs = 1`)** waits on `EVFLG "T_P_LAYER1"` (`0x0409_9F1C`) for unemulated DSP/TDMA interrupts (`INTC0` bit 21).
-- **First action:** Disassemble `0x0000_BB99` (`INTC0` bit 9 keypad ISR) — live keypresses raise `INTC0` bit 9 (`0x0000_0200`) and wake `T_P_APP` (`runs: 167 → 217`), but `KPD_INT_RAW` stays `0x1` and no refresh past `#104` fires yet. Also decide whether to reverse-engineer the minimal GSM DSP/TDMA wake handshake to keep `T_P_LAYER1` draining `Q_P_LAYER1`.
+  - Steady-state @ `85M` steps (`mocor_home_complete.png`): `128×160`, **`18,253 / 20,480`** non-black px, **`148`** unique colors.
+  - `T_P_APP` (`0x0408_28A0`, `runs = 167`) idle on `"Q_P_APP"`, `T_LCD` (`0x0428_6800`, `runs = 149`) idle on `"LCD TASK SEMAPHORE"`.
+  - **`0x0000_BB99` discovery:** Disassembly proved `INTC0` bit 9 is **`TIM5`**, NOT `KEYPAD`!
+- **First action:** Find the true SC6531E `KEYPAD` `INTC0` bit from the `0x8700_0000` driver init in `flash.bin`, rewire `KEYPAD_INTC0_BIT` from `9` to the real line, and verify `Z` (`Menu`) / `X` (`Contacts`) open the MOCOR menus live in the GUI!

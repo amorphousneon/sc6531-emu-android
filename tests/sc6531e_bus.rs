@@ -1383,6 +1383,55 @@ fn lcdc_osd1_rgb565_and_argb8888_partial_overlay() {
 }
 
 #[test]
+fn lcdc_img0_4250_plus_full_osd1_argb8888_composites_wallpaper_and_partial_bar() {
+    let mut bus = Sc6531eBus::new();
+    // Wallpaper at IMG0 (0x040D_D400): solid green (0x07E0), img_ctrl = 0x4250.
+    let wp = 0x040D_D400u32;
+    for i in 0..(128 * 160) {
+        bus.write16(wp + (i as u32) * 2, 0x07E0);
+    }
+    // Full-screen ARGB8888 text overlay at OSD1 (0x041F_6C00): (10,80) opaque white, rest transparent.
+    let txt = 0x041F_6C00u32;
+    for i in 0..(128 * 160) {
+        bus.write32(txt + (i as u32) * 4, 0x0000_0000);
+    }
+    bus.write32(txt + ((80 * 128 + 10) * 4), 0xFFFF_FFFF);
+
+    bus.write32(0x20D0_0004, (160 << 16) | 128);
+    bus.write32(0x20D0_0020, 0x0000_4250);
+    bus.write32(0x20D0_0024, wp >> 2);
+    bus.write32(0x20D0_002C, (160 << 16) | 128);
+    bus.write32(0x20D0_0030, 128);
+    bus.write32(0x20D0_0050, 0x0000_0030);
+    bus.write32(0x20D0_0054, txt >> 2);
+    bus.write32(0x20D0_005C, (160 << 16) | 128);
+    bus.write32(0x20D0_0060, 128);
+    bus.write32(0x20D0_0064, 0);
+    bus.write32(0x20D0_0068, 0xFF);
+    bus.write32(0x20D0_0000, 1 << 3);
+
+    assert_eq!(bus.display.gc9106.framebuffer[0], 0x07E0);
+    assert_eq!(bus.display.gc9106.framebuffer[80 * 128 + 10], 0xFFFF);
+
+    // Partial 128×18 status bar refresh with stale IMG0 pointer preserves wallpaper + text below y=18.
+    let stale_logo = 0x040D_3300u32;
+    for i in 0..(128 * 160) {
+        bus.write16(stale_logo + (i as u32) * 2, 0xF800);
+    }
+    let bar = 0x0429_B100u32;
+    bus.write32(bar + 4, 0xFF00_00FF); // (1,0) opaque blue
+    bus.write32(0x20D0_0024, stale_logo >> 2);
+    bus.write32(0x20D0_0054, bar >> 2);
+    bus.write32(0x20D0_005C, (18 << 16) | 128);
+    bus.write32(0x20D0_0000, 1 << 3);
+
+    assert_eq!(bus.display.gc9106.framebuffer[1], 0x001F); // status bar icon
+    assert_eq!(bus.display.gc9106.framebuffer[80 * 128 + 10], 0xFFFF); // text preserved
+    assert_eq!(bus.display.gc9106.framebuffer[100 * 128], 0x07E0); // wallpaper preserved
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
 fn keypad_irq_asserts_intc0_bit9_and_clears() {
     let mut bus = Sc6531eBus::new();
     // Enable keypad press+release interrupts (bits 0 and 4).
