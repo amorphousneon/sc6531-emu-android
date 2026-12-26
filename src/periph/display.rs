@@ -1,0 +1,541 @@
+//! GC9106 128×160 RGB565 controller, LCM (`0x2080_0000` / `0x6000_0000`),
+//! and LCDC (`0x20D0_0000`) display pipeline.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::Path;
+
+pub const FB_WIDTH: usize = 128;
+pub const FB_HEIGHT: usize = 160;
+pub const FB_PIXELS: usize = FB_WIDTH * FB_HEIGHT; // 20,480 (128x160 or 160x128)
+
+/// Panel geometry mode (supports portrait `128×160` and landscape `160×128`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PanelLayout {
+    Auto,
+    Portrait128x160,
+    Landscape160x128,
+}
+
+impl PanelLayout {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Portrait128x160,
+            Self::Portrait128x160 => Self::Landscape160x128,
+            Self::Landscape160x128 => Self::Auto,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Portrait128x160 => "128×160",
+            Self::Landscape160x128 => "160×128",
+        }
+    }
+}
+
+/// GC9106 RGB565 display controller state machine (dynamic `128×160` / `160×128`).
+#[derive(Clone, Debug)]
+pub struct Gc9106 {
+    pub framebuffer: Vec<u16>,
+    pub fb_width: usize,
+    pub fb_height: usize,
+    pub layout_mode: PanelLayout,
+    cmd: u8,
+    params: Vec<u8>,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    writing_ram: bool,
+    pending_hi: Option<u8>,
+    pub col_start: u16,
+    pub col_end: u16,
+    pub row_start: u16,
+    pub row_end: u16,
+    cur_col: u16,
+    cur_row: u16,
+    pub madctl: u8,
+}
+
+impl Default for Gc9106 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Gc9106 {
+    pub fn new() -> Self {
+        Self {
+            framebuffer: vec![0u16; FB_PIXELS],
+            fb_width: FB_WIDTH,
+            fb_height: FB_HEIGHT,
+            layout_mode: PanelLayout::Auto,
+            cmd: 0,
+            params: Vec::new(),
+            read_buf: Vec::new(),
+            read_pos: 0,
+            writing_ram: false,
+            pending_hi: None,
+            col_start: 0,
+            col_end: (FB_WIDTH - 1) as u16,
+            row_start: 0,
+            row_end: (FB_HEIGHT - 1) as u16,
+            cur_col: 0,
+            cur_row: 0,
+            madctl: 0,
+        }
+    }
+
+    /// Resolve effective `(width, height)` given the current layout mode,
+    /// `MADCTL` `MV` bit (`0x20`), and an optional `LCDC` width hint.
+    pub fn effective_dims(&self, lcdc_width_hint: usize) -> (usize, usize) {
+        match self.layout_mode {
+            PanelLayout::Portrait128x160 => (FB_WIDTH, FB_HEIGHT),
+            PanelLayout::Landscape160x128 => (FB_HEIGHT, FB_WIDTH),
+            PanelLayout::Auto => {
+                if lcdc_width_hint > FB_WIDTH || (self.madctl & 0x20) != 0 {
+                    (FB_HEIGHT, FB_WIDTH)
+                } else {
+                    (FB_WIDTH, FB_HEIGHT)
+                }
+            }
+        }
+    }
+
+    /// Update active framebuffer dimensions (both `128×160` and `160×128` fit `FB_PIXELS`).
+    pub fn set_dims(&mut self, w: usize, h: usize) {
+        debug_assert!(w * h <= self.framebuffer.len());
+        self.fb_width = w;
+        self.fb_height = h;
+        let max_c = w.saturating_sub(1) as u16;
+        let max_r = h.saturating_sub(1) as u16;
+        self.col_start = self.col_start.min(max_c);
+        self.col_end = self.col_end.min(max_c).max(self.col_start);
+        self.row_start = self.row_start.min(max_r);
+        self.row_end = self.row_end.min(max_r).max(self.row_start);
+    }
+
+    pub fn write_cmd(&mut self, cmd: u8) {
+        self.cmd = cmd;
+        self.params.clear();
+        self.read_buf.clear();
+        self.read_pos = 0;
+        self.pending_hi = None;
+        self.writing_ram = cmd == 0x2C;
+        match cmd {
+            0x2C => {
+                self.cur_col = self.col_start;
+                self.cur_row = self.row_start;
+            }
+            // RDDID (0x04) and RDID4 (0xD3): dummy + 0x00, 0x91, 0x06 (GC9106 ID 0x009106).
+            0x04 | 0xD3 => {
+                self.read_buf.extend_from_slice(&[0x00, 0x00, 0x91, 0x06]);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn set_read_bytes(&mut self, bytes: &[u8]) {
+        self.read_buf.clear();
+        self.read_buf.extend_from_slice(bytes);
+        self.read_pos = 0;
+    }
+
+    pub fn read_data8(&mut self) -> u8 {
+        if self.read_pos < self.read_buf.len() {
+            let b = self.read_buf[self.read_pos];
+            self.read_pos += 1;
+            b
+        } else {
+            0
+        }
+    }
+
+    pub fn read_data16(&mut self) -> u16 {
+        self.read_data8() as u16
+    }
+
+    pub fn write_data8(&mut self, byte: u8) {
+        if self.writing_ram {
+            if let Some(hi) = self.pending_hi.take() {
+                self.put_pixel(((hi as u16) << 8) | (byte as u16));
+            } else {
+                self.pending_hi = Some(byte);
+            }
+            return;
+        }
+        self.push_param(byte);
+    }
+
+    pub fn write_data16(&mut self, val: u16) {
+        if self.writing_ram {
+            self.put_pixel(val);
+            return;
+        }
+        self.push_param(val as u8);
+    }
+
+    fn push_param(&mut self, byte: u8) {
+        self.params.push(byte);
+        match self.cmd {
+            0x2A if self.params.len() == 4 => {
+                // CASET: column address set
+                let s = ((self.params[0] as u16) << 8) | (self.params[1] as u16);
+                let e = ((self.params[2] as u16) << 8) | (self.params[3] as u16);
+                let max_c = self.fb_width.saturating_sub(1) as u16;
+                self.col_start = s.min(max_c);
+                self.col_end = e.min(max_c).max(self.col_start);
+                self.cur_col = self.col_start;
+            }
+            0x2B if self.params.len() == 4 => {
+                // RASET: row address set
+                let s = ((self.params[0] as u16) << 8) | (self.params[1] as u16);
+                let e = ((self.params[2] as u16) << 8) | (self.params[3] as u16);
+                let max_r = self.fb_height.saturating_sub(1) as u16;
+                self.row_start = s.min(max_r);
+                self.row_end = e.min(max_r).max(self.row_start);
+                self.cur_row = self.row_start;
+            }
+            0x36 if self.params.len() == 1 => {
+                // MADCTL: memory data access control; MV (bit 5) swaps W/H in Auto mode.
+                self.madctl = self.params[0];
+                if self.layout_mode == PanelLayout::Auto {
+                    let (w, h) = self.effective_dims(0);
+                    self.set_dims(w, h);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn put_pixel(&mut self, rgb565: u16) {
+        let mut x = self.cur_col as usize;
+        let mut y = self.cur_row as usize;
+
+        // Basic MADCTL mirroring support (MY = bit 7, MX = bit 6).
+        if (self.madctl & 0x40) != 0 {
+            x = self.fb_width.saturating_sub(1).saturating_sub(x);
+        }
+        if (self.madctl & 0x80) != 0 {
+            y = self.fb_height.saturating_sub(1).saturating_sub(y);
+        }
+        if x < self.fb_width && y < self.fb_height {
+            self.framebuffer[y * self.fb_width + x] = rgb565;
+        }
+
+        if self.cur_col < self.col_end {
+            self.cur_col += 1;
+        } else {
+            self.cur_col = self.col_start;
+            if self.cur_row < self.row_end {
+                self.cur_row += 1;
+            } else {
+                self.cur_row = self.row_start;
+            }
+        }
+    }
+
+    /// Convert active RGB565 framebuffer into RGBA8888 bytes, returning `(width, height)`.
+    pub fn to_rgba8(&self, out: &mut Vec<u8>) -> (usize, usize) {
+        let w = self.fb_width;
+        let h = self.fb_height;
+        let count = w * h;
+        out.resize(count * 4, 0);
+        for (i, &px) in self.framebuffer[..count].iter().enumerate() {
+            let (r, g, b) = rgb565_to_rgb8(px);
+            let o = i * 4;
+            out[o] = r;
+            out[o + 1] = g;
+            out[o + 2] = b;
+            out[o + 3] = 0xFF;
+        }
+        (w, h)
+    }
+
+    /// Write the active framebuffer as a binary PPM (`P6`) image.
+    pub fn write_ppm(&self, path: &Path) -> io::Result<()> {
+        let w = self.fb_width;
+        let h = self.fb_height;
+        let count = w * h;
+        let mut f = File::create(path)?;
+        write!(f, "P6\n{w} {h}\n255\n")?;
+        let mut rgb = Vec::with_capacity(count * 3);
+        for &px in &self.framebuffer[..count] {
+            let (r, g, b) = rgb565_to_rgb8(px);
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
+        }
+        f.write_all(&rgb)
+    }
+}
+
+#[inline]
+pub fn rgb565_to_rgb8(px: u16) -> (u8, u8, u8) {
+    let r = (((px >> 11) & 0x1F) * 255 / 31) as u8;
+    let g = (((px >> 5) & 0x3F) * 255 / 63) as u8;
+    let b = ((px & 0x1F) * 255 / 31) as u8;
+    (r, g, b)
+}
+
+/// LCM / SPI1 bridge (`0x2080_0000`) and direct command/data window (`0x6000_0000`).
+#[derive(Clone, Debug, Default)]
+pub struct Lcm {
+    regs: HashMap<u32, u32>,
+}
+
+impl Lcm {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn read32(&self, offset: u32) -> u32 {
+        match offset {
+            // Bit 1 = 0 (not busy).
+            0x00 => *self.regs.get(&0x00).unwrap_or(&0) & !(1 << 1),
+            // +0x28 (SPI1/LCM STS2): bit 8 = 1 (TX_FIFO_REALLY_EMPTY).
+            0x28 => *self.regs.get(&0x28).unwrap_or(&0) | (1 << 8),
+            // +0x34 (SPI1/LCM STS3): bit 7 = 1 (TX_FIFO_EMPTY), bit 8 = 0 (not busy).
+            0x34 => (*self.regs.get(&0x34).unwrap_or(&0) & !(1 << 8)) | (1 << 7),
+            _ => *self.regs.get(&offset).unwrap_or(&0),
+        }
+    }
+
+    pub fn write32(&mut self, offset: u32, val: u32) {
+        self.regs.insert(offset, val);
+    }
+}
+
+/// LCDC controller (`0x20D0_0000`) backing registers and refresh trigger.
+#[derive(Clone, Debug, Default)]
+pub struct Lcdc {
+    regs: HashMap<u32, u32>,
+    pub last_refresh: Option<LcdcRefresh>,
+}
+
+/// Active RGB565 layer descriptor returned when LCDC refresh is triggered.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LcdcRefresh {
+    pub bg_color: u16,
+    pub layer_enabled: bool,
+    pub disp_w: usize,
+    pub disp_h: usize,
+    pub base_addr: u32,
+    pub width: usize,
+    pub height: usize,
+    pub pitch: usize,
+    pub dst_x: usize,
+    pub dst_y: usize,
+}
+
+#[inline]
+fn rgb888_to_rgb565(c: u32) -> u16 {
+    let r = ((c >> 19) & 0x1F) as u16;
+    let g = ((c >> 10) & 0x3F) as u16;
+    let b = ((c >> 3) & 0x1F) as u16;
+    (r << 11) | (g << 5) | b
+}
+
+impl Lcdc {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn read32(&self, offset: u32) -> u32 {
+        match offset {
+            // IRQ raw: bit 0 = 1 (frame-end ready).
+            0x11C => *self.regs.get(&0x11C).unwrap_or(&0) | 1,
+            _ => *self.regs.get(&offset).unwrap_or(&0),
+        }
+    }
+
+    /// Write an LCDC register. Returns `Some(LcdcRefresh)` if CTRL (`+0x00`) bit 3
+    /// (start-refresh) is set.
+    ///
+    /// Per upstream `fpdoom/syscode.c`:
+    /// - `+0x04` = `disp_size` (`w | h << 16`, e.g. `128×160` or `160×128`).
+    /// - `+0x10` = `bg_color` (RGB888, used to clear unused/out-of-rect rows).
+    /// - `+0x20` = `img.ctrl` (bit 0 = layer enable).
+    /// - `+0x24` = `img.y_base_addr` (**word-shifted `addr >> 2`**).
+    /// - `+0x2C` = `img.size_xy` (`w | h << 16`).
+    /// - `+0x30` = `img.pitch` (in pixels).
+    /// - `+0x34` = `img.disp_xy` (`x | y << 16`).
+    pub fn write32(&mut self, offset: u32, val: u32) -> Option<LcdcRefresh> {
+        self.regs.insert(offset, val);
+        if offset == 0x00 && (val & (1 << 3)) != 0 {
+            let disp_size = *self
+                .regs
+                .get(&0x04)
+                .unwrap_or(&((FB_HEIGHT as u32) << 16 | FB_WIDTH as u32));
+            let disp_w = (disp_size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+            let disp_h = ((disp_size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+            let bg_color = rgb888_to_rgb565(*self.regs.get(&0x10).unwrap_or(&0));
+            let img_ctrl = *self.regs.get(&0x20).unwrap_or(&0);
+            let refresh = if let Some(&word_addr) = self.regs.get(&0x24) {
+                let base_addr = word_addr.wrapping_shl(2);
+                if (0x0400_0000..0x1440_0000).contains(&base_addr) {
+                    let size = *self.regs.get(&0x2C).unwrap_or(&disp_size);
+                    let width = (size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+                    let height = ((size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+                    let pitch_raw = *self.regs.get(&0x30).unwrap_or(&(width as u32)) as usize;
+                    let pitch = if pitch_raw == 0 { width } else { pitch_raw };
+                    let pos = *self.regs.get(&0x34).unwrap_or(&0);
+                    let dst_x = (pos & 0xFFFF) as usize;
+                    let dst_y = ((pos >> 16) & 0xFFFF) as usize;
+                    LcdcRefresh {
+                        bg_color,
+                        layer_enabled: (img_ctrl & 1) != 0,
+                        disp_w,
+                        disp_h,
+                        base_addr,
+                        width,
+                        height,
+                        pitch,
+                        dst_x,
+                        dst_y,
+                    }
+                } else {
+                    LcdcRefresh {
+                        bg_color,
+                        layer_enabled: false,
+                        disp_w,
+                        disp_h,
+                        base_addr: 0,
+                        width: 0,
+                        height: 0,
+                        pitch: 0,
+                        dst_x: 0,
+                        dst_y: 0,
+                    }
+                }
+            } else {
+                let mut found = None;
+                for &base_off in &[0x20u32, 0x44, 0x50, 0x70, 0x80] {
+                    if let Some(&addr) = self.regs.get(&base_off)
+                        && (0x0400_0000..0x1440_0000).contains(&addr)
+                    {
+                        found = Some(addr);
+                        break;
+                    }
+                }
+                if let Some(addr) = found {
+                    LcdcRefresh {
+                        bg_color,
+                        layer_enabled: true,
+                        disp_w,
+                        disp_h,
+                        base_addr: addr,
+                        width: disp_w,
+                        height: disp_h,
+                        pitch: disp_w,
+                        dst_x: 0,
+                        dst_y: 0,
+                    }
+                } else {
+                    LcdcRefresh {
+                        bg_color,
+                        layer_enabled: false,
+                        disp_w,
+                        disp_h,
+                        base_addr: 0,
+                        width: 0,
+                        height: 0,
+                        pitch: 0,
+                        dst_x: 0,
+                        dst_y: 0,
+                    }
+                }
+            };
+            self.last_refresh = Some(refresh);
+            return Some(refresh);
+        }
+        None
+    }
+}
+
+/// Combined SC6531E display subsystem (GC9106 + LCM + LCDC + SPI1 at `0x6900_0000`).
+#[derive(Clone, Debug, Default)]
+pub struct Display {
+    pub gc9106: Gc9106,
+    pub lcm: Lcm,
+    pub lcdc: Lcdc,
+    pub refreshed: bool,
+    spi1_regs: HashMap<u32, u32>,
+}
+
+impl Display {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Read from SC6531E SPI1 (`0x6900_0000..=0x6900_0FFF`).
+    pub fn spi1_read32(&mut self, offset: u32) -> u32 {
+        match offset {
+            // +0x00: RX data from GC9106 (used for RDDID / RDID4 probes).
+            0x00 => self.gc9106.read_data8() as u32,
+            // +0x28: INT_RAW — bit 8 = 1 (TX_FIFO_REALLY_EMPTY).
+            0x28 => *self.spi1_regs.get(&0x28).unwrap_or(&0) | (1 << 8),
+            // +0x34: STS2 — bit 7 = 1 (TX_FIFO_EMPTY), bit 8 = 0 (not busy),
+            // bit 5 = 0 (RX_FIFO not empty so spi_recv completes immediately).
+            0x34 => {
+                (*self.spi1_regs.get(&0x34).unwrap_or(&0) & !((1 << 8) | (1 << 5))) | (1 << 7)
+            }
+            _ => *self.spi1_regs.get(&offset).unwrap_or(&0),
+        }
+    }
+
+    /// Write to SC6531E SPI1 (`0x6900_0000..=0x6900_0FFF`).
+    pub fn spi1_write32(&mut self, offset: u32, val: u32) {
+        if offset == 0x00 {
+            let ctl64 = *self.spi1_regs.get(&0x64).unwrap_or(&0);
+            let ctl54 = *self.spi1_regs.get(&0x54).unwrap_or(&0);
+            // Bit 15 of +0x54 acts as the D/C line (0 = cmd, 1 = data).
+            // During spi_recv (RX_EN bit 0 set), retris.bin probes GC9106 with
+            // 16-bit shifted single-byte reads: 0xDA00 -> 0x00, 0xDB00 -> 0x91, 0xDC00 -> 0x06.
+            if (ctl64 & 1) != 0 {
+                let cmd_hi = (val >> 8) as u8;
+                match cmd_hi {
+                    0xDA => self.gc9106.set_read_bytes(&[0x00]),
+                    0xDB => self.gc9106.set_read_bytes(&[0x91]),
+                    0xDC => self.gc9106.set_read_bytes(&[0x06]),
+                    _ if (ctl54 & 0x8000) == 0 => self.gc9106.write_cmd(val as u8),
+                    _ => {}
+                }
+            } else if (ctl54 & 0x8000) == 0 {
+                self.gc9106.write_cmd(val as u8);
+            } else {
+                self.gc9106.write_data8(val as u8);
+            }
+        } else {
+            self.spi1_regs.insert(offset, val);
+        }
+    }
+
+    /// Handle an 8-bit write to the LCM window (`0x6000_0000`).
+    pub fn window_write8(&mut self, addr: u32, val: u8) {
+        if (addr & (1 << 17)) == 0 {
+            self.gc9106.write_cmd(val);
+        } else {
+            self.gc9106.write_data8(val);
+        }
+    }
+
+    /// Handle a 16-bit or 32-bit write to the LCM window (`0x6000_0000`).
+    pub fn window_write16(&mut self, addr: u32, val: u16) {
+        if (addr & (1 << 17)) == 0 {
+            self.gc9106.write_cmd(val as u8);
+        } else {
+            self.gc9106.write_data16(val);
+        }
+    }
+
+    /// Handle a read from the LCM window (`0x6000_0000`).
+    pub fn window_read16(&mut self, addr: u32) -> u16 {
+        if (addr & (1 << 17)) == 0 {
+            0
+        } else {
+            self.gc9106.read_data16()
+        }
+    }
+}

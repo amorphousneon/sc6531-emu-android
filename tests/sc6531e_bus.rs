@@ -1,0 +1,700 @@
+//! Unit tests for the SC6531E Stage-1 bus and peripherals.
+
+use sc6531e_emu::bus::{Bus, Sc6531eBus, mem_map};
+use sc6531e_emu::periph::{FB_WIDTH, key_code};
+
+#[test]
+fn psram_alias_and_nor_readonly() {
+    let mut bus = Sc6531eBus::new();
+    bus.load_flash(&[0x12, 0x34, 0x56, 0x78]);
+    assert_eq!(bus.read32(mem_map::NOR_BASE), 0x7856_3412);
+    assert_eq!(bus.read32(mem_map::NOR_ALIAS_BASE), 0x7856_3412);
+    bus.write32(mem_map::NOR_BASE, 0xDEAD_BEEF);
+    bus.write32(mem_map::NOR_ALIAS_BASE, 0xDEAD_BEEF);
+    assert_eq!(bus.read32(mem_map::NOR_BASE), 0x7856_3412, "NOR must be read-only");
+    assert_eq!(bus.read32(mem_map::NOR_ALIAS_BASE), 0x7856_3412);
+
+    // Write via 0x1400_0000 alias, read via 0x0400_0000 base and vice versa.
+    bus.write32(mem_map::PSRAM_ALIAS_BASE + 0x100, 0xCAFE_BABE);
+    assert_eq!(bus.read32(mem_map::PSRAM_BASE + 0x100), 0xCAFE_BABE);
+    bus.write32(mem_map::PSRAM_BASE + 0x104, 0x1122_3344);
+    assert_eq!(bus.read32(mem_map::PSRAM_ALIAS_BASE + 0x104), 0x1122_3344);
+
+    // SRAM scratch area around reset stack.
+    bus.write32(mem_map::SRAM_RESET_SP - 4, 0x55AA_1234);
+    assert_eq!(bus.read32(mem_map::SRAM_RESET_SP - 4), 0x55AA_1234);
+}
+
+#[test]
+fn chip_id_and_aon_apb_set_clr() {
+    let mut bus = Sc6531eBus::new();
+    assert_eq!(bus.read32(0x8B00_035C), 0x3632_0000);
+    assert_eq!(bus.read32(0x8B00_0360), 0x5343_3635);
+    assert_eq!(bus.read32(0x8B00_0364), 0x0000_0001);
+
+    // Backing R/W storage for CPU freq & LCM reset.
+    bus.write32(0x8B00_004C, 0x0000_00A5);
+    assert_eq!(bus.read32(0x8B00_004C), 0x0000_00A5);
+    bus.write32(0x8B00_0224, 0x1);
+    assert_eq!(bus.read32(0x8B00_0224), 0x1);
+
+    // SET (+0x1068) / CLR (+0x2068) alias pairs.
+    bus.write32(0x8B00_1068, 0b1010);
+    assert_eq!(bus.read32(0x8B00_0068), 0b1010);
+    bus.write32(0x8B00_1068, 0b0101);
+    assert_eq!(bus.read32(0x8B00_0068), 0b1111);
+    bus.write32(0x8B00_2068, 0b0110);
+    assert_eq!(bus.read32(0x8B00_0068), 0b1001);
+}
+
+#[test]
+fn aon_timer_advancement_and_countdown() {
+    let mut bus = Sc6531eBus::new();
+    let t0 = bus.read32(0x8100_0024);
+    bus.tick(208 * 10);
+    let t1 = bus.read32(0x8100_0024);
+    assert_eq!(t1, t0 + 10);
+
+    // Wraps at 23 bits (0x7F_FFFF).
+    bus.write32(0x8100_0024, 0x007F_FFFE);
+    bus.tick(208 * 4);
+    assert_eq!(bus.read32(0x8100_0024), 2);
+
+    // Countdown timer exits busy-waits.
+    bus.write32(0x8100_0040, 100);
+    bus.write32(0x8100_004C, 0x2); // enable
+    assert_eq!(bus.read32(0x8100_0048), 100);
+    bus.tick(208 * 10);
+    assert!(bus.read32(0x8100_0048) < 100);
+}
+
+#[test]
+fn adi_sc1161_fifo_and_indirect_read() {
+    let mut bus = Sc6531eBus::new();
+    let sts = bus.read32(0x8200_0004);
+    assert_ne!(sts & (1 << 21), 0, "FIFO empty bit 21 must be 1");
+    assert_eq!(sts & (1 << 22), 0, "FIFO full bit 22 must be 0");
+
+    // Direct 32-bit read of SC1161 analog window at +0x1400.
+    assert_eq!(bus.read32(0x8200_1400), 0x1161_A000);
+
+    // Indirect read via +0x08 cmd / +0x0C data.
+    bus.write32(0x8200_0008, 0x0000);
+    let rd_lo = bus.read32(0x8200_000C);
+    assert_eq!(rd_lo & (1 << 31), 0, "not-busy bit 31 must be 0");
+    assert_eq!(rd_lo & 0xFFFF, 0xA000);
+
+    bus.write32(0x8200_0008, 0x0004);
+    assert_eq!(bus.read32(0x8200_000C) & 0xFFFF, 0x1161);
+}
+
+#[test]
+fn gc9106_caset_raset_ramwr_and_lcdc() {
+    let mut bus = Sc6531eBus::new();
+    // LCM status bit 1 = 0 (not busy).
+    assert_eq!(bus.read32(0x2080_0000) & (1 << 1), 0);
+    // LCDC IRQ raw bit 0 = 1 (frame-end ready).
+    assert_ne!(bus.read32(0x20D0_011C) & 1, 0);
+
+    let cmd = 0x6000_0000u32;
+    let dat = 0x6002_0000u32; // bit 17 = 1
+
+    // CASET: col 10..=11
+    bus.write16(cmd, 0x2A);
+    bus.write16(dat, 0);
+    bus.write16(dat, 10);
+    bus.write16(dat, 0);
+    bus.write16(dat, 11);
+
+    // RASET: row 20..=21
+    bus.write16(cmd, 0x2B);
+    bus.write16(dat, 0);
+    bus.write16(dat, 20);
+    bus.write16(dat, 0);
+    bus.write16(dat, 21);
+
+    // RAMWR: write 4 RGB565 pixels (fills 2x2 rect)
+    bus.write16(cmd, 0x2C);
+    bus.write16(dat, 0xF800); // (10, 20) red
+    bus.write16(dat, 0x07E0); // (11, 20) green
+    bus.write16(dat, 0x001F); // (10, 21) blue
+    bus.write16(dat, 0xFFFF); // (11, 21) white
+
+    let fb = &bus.display.gc9106.framebuffer;
+    assert_eq!(fb[20 * FB_WIDTH + 10], 0xF800);
+    assert_eq!(fb[20 * FB_WIDTH + 11], 0x07E0);
+    assert_eq!(fb[21 * FB_WIDTH + 10], 0x001F);
+    assert_eq!(fb[21 * FB_WIDTH + 11], 0xFFFF);
+
+    // Keypad idle state: INT_RAW = 0, KEY_STATUS = 0x08 (bit 3 invalid/empty).
+    assert_eq!(bus.read32(0x8700_0008), 0);
+    assert_eq!(bus.read32(0x8700_002C), 0x08);
+}
+
+#[test]
+fn keypad_matrix_press_release_queue_and_clear() {
+    let mut bus = Sc6531eBus::new();
+
+    // Press CENTER (row 1, col 1 -> 0x11) and verify press edge event.
+    bus.keypad.set_key(key_code::CENTER, true);
+    // Repeated key_down while held must NOT enqueue duplicate press events.
+    bus.keypad.set_key(key_code::CENTER, true);
+    assert_eq!(bus.read32(0x8700_0008), 1 << 0, "slot 0 PRESS bit must be set");
+    assert_eq!(bus.read32(0x8700_002C), 0x11, "CENTER is (row=1, col=1)");
+    assert_eq!(bus.read32(0x8700_002C) & 0x08, 0, "bit 3 must be 0 for valid key");
+
+    // Release CENTER while press is still pending -> release queued behind it.
+    bus.keypad.set_key(key_code::CENTER, false);
+    assert_eq!(bus.read32(0x8700_0008), 1 << 0);
+
+    // Acknowledge press via KPD_INT_CLR (+0x10) -> promotes release event (bit 4).
+    bus.write32(0x8700_0010, 0x0FFF);
+    assert_eq!(bus.read32(0x8700_0008), 1 << 4, "slot 0 RELEASE bit must be set");
+    assert_eq!(bus.read32(0x8700_002C), 0x11);
+
+    // Acknowledge release -> queue empty, bit 3 set in KEY_STATUS.
+    bus.write32(0x8700_0010, 0x0FFF);
+    assert_eq!(bus.read32(0x8700_0008), 0);
+    assert_eq!(bus.read32(0x8700_002C), 0x08);
+
+    // Verify (col << 4) | row encoding matches live SC6531E hardware behavior.
+    assert_eq!(key_code::UP, 0x10); // row 0, col 1
+    assert_eq!(key_code::LEFT, 0x01); // row 1, col 0
+    assert_eq!(key_code::RIGHT, 0x21); // row 1, col 2
+    assert_eq!(key_code::DOWN, 0x12); // row 2, col 1
+}
+
+#[test]
+fn smc_psram_id_probe_mode() {
+    let mut bus = Sc6531eBus::new();
+    bus.print_unhandled = false;
+
+    // Seed normal PSRAM bytes first.
+    bus.write8(mem_map::PSRAM_BASE, 0xAA);
+    bus.write8(mem_map::PSRAM_BASE + 1, 0xBB);
+    bus.write8(mem_map::PSRAM_BASE + 2, 0xCC);
+
+    // Enter ID-probe mode (SMC +0x84 bit 0 = 0).
+    bus.write32(0x2000_0084, 0);
+    assert_eq!(bus.read8(mem_map::PSRAM_BASE + 1) & 0x1F, 0x0D);
+    assert_eq!(bus.read8(mem_map::PSRAM_BASE + 2), 0x00);
+    // Writes during ID mode must not corrupt PSRAM.
+    bus.write8(mem_map::PSRAM_BASE, 0x12);
+
+    // Exit ID-probe mode (SMC +0x84 bit 0 = 1) -> normal PSRAM intact.
+    bus.write32(0x2000_0084, 1);
+    assert_eq!(bus.read8(mem_map::PSRAM_BASE), 0xAA);
+    assert_eq!(bus.read8(mem_map::PSRAM_BASE + 1), 0xBB);
+    assert_eq!(bus.read8(mem_map::PSRAM_BASE + 2), 0xCC);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn sdio0_cmd6_data_present_sets_xfer_complete() {
+    let mut bus = Sc6531eBus::new();
+    bus.sdio.log_unhandled = false;
+    bus.sdio.load_image(vec![0u8; 4096]);
+
+    // ACMD6 (no DATA_PRESENT bit 21) -> CMD_COMPLETE only (0x01).
+    bus.write32(0x2070_0030, 0xFFFF_FFFF);
+    bus.write32(0x2070_000C, 0x061A_0000);
+    assert_eq!(bus.read32(0x2070_0030) & 0x3, 0x1);
+
+    // CMD6 SWITCH_FUNC (DATA_PRESENT bit 21 set) -> CMD_COMPLETE | XFER_COMPLETE (0x03).
+    bus.write32(0x2070_0030, 0xFFFF_FFFF);
+    bus.write32(0x2070_000C, 0x063A_0010);
+    assert_eq!(bus.read32(0x2070_0030) & 0x3, 0x3);
+}
+
+#[test]
+fn orientation_dpad_remap_and_rgba_rotation() {
+    use sc6531e_emu::periph::FB_HEIGHT;
+    use sc6531e_emu::ui::{DpadDir, Orientation, rotate_rgba};
+
+    // Exact D-pad remapping per spec.
+    assert_eq!(Orientation::Deg0.remap_dpad(DpadDir::Up), key_code::UP);
+    assert_eq!(Orientation::Deg0.remap_dpad(DpadDir::Down), key_code::DOWN);
+    assert_eq!(Orientation::Deg0.remap_dpad(DpadDir::Left), key_code::LEFT);
+    assert_eq!(Orientation::Deg0.remap_dpad(DpadDir::Right), key_code::RIGHT);
+
+    assert_eq!(Orientation::Deg90Cw.remap_dpad(DpadDir::Up), key_code::LEFT);
+    assert_eq!(Orientation::Deg90Cw.remap_dpad(DpadDir::Right), key_code::UP);
+    assert_eq!(Orientation::Deg90Cw.remap_dpad(DpadDir::Down), key_code::RIGHT);
+    assert_eq!(Orientation::Deg90Cw.remap_dpad(DpadDir::Left), key_code::DOWN);
+
+    assert_eq!(Orientation::Deg180.remap_dpad(DpadDir::Up), key_code::DOWN);
+    assert_eq!(Orientation::Deg180.remap_dpad(DpadDir::Down), key_code::UP);
+    assert_eq!(Orientation::Deg180.remap_dpad(DpadDir::Left), key_code::RIGHT);
+    assert_eq!(Orientation::Deg180.remap_dpad(DpadDir::Right), key_code::LEFT);
+
+    assert_eq!(Orientation::Deg270Cw.remap_dpad(DpadDir::Up), key_code::RIGHT);
+    assert_eq!(Orientation::Deg270Cw.remap_dpad(DpadDir::Right), key_code::DOWN);
+    assert_eq!(Orientation::Deg270Cw.remap_dpad(DpadDir::Down), key_code::LEFT);
+    assert_eq!(Orientation::Deg270Cw.remap_dpad(DpadDir::Left), key_code::UP);
+
+    // Corner pixel rotation sanity check: mark top-left (0, 0) red.
+    let mut src = vec![0u8; FB_WIDTH * FB_HEIGHT * 4];
+    src[0..4].copy_from_slice(&[255, 0, 0, 255]);
+    let mut dst = Vec::new();
+
+    let (w90, h90) = rotate_rgba(&src, &mut dst, Orientation::Deg90Cw);
+    assert_eq!((w90, h90), (160, 128));
+    // (0, 0) -> (159, 0)
+    assert_eq!(&dst[159 * 4..159 * 4 + 4], &[255, 0, 0, 255]);
+
+    let (w180, h180) = rotate_rgba(&src, &mut dst, Orientation::Deg180);
+    assert_eq!((w180, h180), (128, 160));
+    let last = ((FB_HEIGHT - 1) * FB_WIDTH + (FB_WIDTH - 1)) * 4;
+    assert_eq!(&dst[last..last + 4], &[255, 0, 0, 255]);
+
+    let (w270, h270) = rotate_rgba(&src, &mut dst, Orientation::Deg270Cw);
+    assert_eq!((w270, h270), (160, 128));
+    // (0, 0) -> (0, 127)
+    let bl = (127 * 160) * 4;
+    assert_eq!(&dst[bl..bl + 4], &[255, 0, 0, 255]);
+}
+
+#[test]
+fn key_sensitivity_and_realtime_syst_value() {
+    use sc6531e_emu::periph::Keypad;
+    use sc6531e_emu::ui::{KeyFilter, KeySensitivity};
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let mut kpd = Keypad::new();
+    let mut flt = KeyFilter::new();
+
+    // SlowMenu: first press goes through, rapid re-press within 180ms is suppressed.
+    flt.update(&mut kpd, key_code::DOWN, true, KeySensitivity::SlowMenu, t0);
+    assert_eq!(kpd.read32(0x08), 1 << 0);
+    kpd.write32(0x10, 0x0FFF);
+    flt.update(&mut kpd, key_code::DOWN, false, KeySensitivity::SlowMenu, t0 + Duration::from_millis(20));
+    assert_eq!(kpd.read32(0x08), 1 << 4);
+    kpd.write32(0x10, 0x0FFF);
+    flt.update(&mut kpd, key_code::DOWN, true, KeySensitivity::SlowMenu, t0 + Duration::from_millis(50));
+    assert_eq!(kpd.read32(0x08), 0, "rapid press within 180ms must be throttled");
+    flt.update(&mut kpd, key_code::DOWN, false, KeySensitivity::SlowMenu, t0 + Duration::from_millis(60));
+    flt.update(&mut kpd, key_code::DOWN, true, KeySensitivity::SlowMenu, t0 + Duration::from_millis(200));
+    assert_eq!(kpd.read32(0x08), 1 << 0, "press after 180ms cooldown must fire");
+
+    // TapOnly: single key-down enqueues both press and release immediately.
+    flt.reset(&mut kpd);
+    flt.update(&mut kpd, key_code::CENTER, true, KeySensitivity::TapOnly, t0);
+    assert_eq!(kpd.read32(0x08), 1 << 0);
+    kpd.write32(0x10, 0x0FFF);
+    assert_eq!(kpd.read32(0x08), 1 << 4);
+    kpd.write32(0x10, 0x0FFF);
+    assert_eq!(kpd.read32(0x08), 0);
+
+    // Realtime SYST_VALUE ignores CPU cycle ticks and stays stable across double reads.
+    let mut bus = Sc6531eBus::new();
+    bus.timer.set_realtime_syst(true);
+    let r0 = bus.read32(0x8100_300C);
+    bus.tick(2_080 * 500);
+    assert_eq!(bus.read32(0x8100_300C), r0, "cycles must not accelerate realtime SYST_VALUE");
+    assert_eq!(bus.read32(0x8100_300C), r0, "double-read debounce must remain equal");
+}
+
+#[test]
+fn lcdc_clears_out_of_rect_rows_to_bg_color() {
+    let mut bus = Sc6531eBus::new();
+    // Seed stale pixels in bottom rows (simulating leftover garbage strip).
+    bus.display.gc9106.framebuffer.fill(0xF800);
+
+    // Configure 128x100 RGB565 layer at (0, 0) in PSRAM with black bg_color.
+    let fb_addr = mem_map::PSRAM_BASE + 0x1000;
+    bus.write16(fb_addr, 0x07E0); // (0, 0) green
+    bus.write32(0x20D0_0010, 0x0000_0000); // bg_color = black
+    bus.write32(0x20D0_0020, 0x0000_0251); // img_ctrl bit 0 = enabled
+    bus.write32(0x20D0_0024, fb_addr >> 2); // word-shifted base
+    bus.write32(0x20D0_002C, (100 << 16) | 128);
+    bus.write32(0x20D0_0030, 128);
+    bus.write32(0x20D0_0034, 0);
+    bus.write32(0x20D0_0000, 0x0B); // refresh!
+
+    assert_eq!(bus.display.gc9106.framebuffer[0], 0x07E0);
+    assert_eq!(
+        bus.display.gc9106.framebuffer[130 * FB_WIDTH],
+        0x0000,
+        "rows below active LCDC rect must be cleared to bg_color"
+    );
+}
+
+#[test]
+fn dynamic_panel_geometry_160x128_unclipped_and_manual_override() {
+    use sc6531e_emu::periph::PanelLayout;
+
+    let mut bus = Sc6531eBus::new();
+    let fb_addr = mem_map::PSRAM_BASE + 0x2000;
+
+    // Seed a 160x128 RGB565 frame with distinct pixels at (0, 0) and (159, 0) and (159, 127).
+    bus.write16(fb_addr, 0xF800); // (0, 0) red
+    bus.write16(fb_addr + 159 * 2, 0x07E0); // (159, 0) green
+    bus.write16(fb_addr + (127 * 160 + 159) * 2, 0x001F); // (159, 127) blue
+
+    // LCDC configured for 160x128 landscape (Auto mode must switch dynamically).
+    bus.write32(0x20D0_0004, (128 << 16) | 160); // disp_size
+    bus.write32(0x20D0_0010, 0x0000_0000); // bg_color
+    bus.write32(0x20D0_0020, 0x0000_0251); // img_ctrl enabled
+    bus.write32(0x20D0_0024, fb_addr >> 2);
+    bus.write32(0x20D0_002C, (128 << 16) | 160);
+    bus.write32(0x20D0_0030, 160);
+    bus.write32(0x20D0_0034, 0);
+    bus.write32(0x20D0_0000, 0x0B); // refresh!
+
+    let mut rgba = Vec::new();
+    let (w, h) = bus.display.gc9106.to_rgba8(&mut rgba);
+    assert_eq!((w, h), (160, 128));
+    assert_eq!(rgba.len(), 160 * 128 * 4);
+    assert_eq!(bus.display.gc9106.framebuffer[0], 0xF800);
+    assert_eq!(bus.display.gc9106.framebuffer[159], 0x07E0, "x=159 must not be clipped");
+    assert_eq!(bus.display.gc9106.framebuffer[127 * 160 + 159], 0x001F);
+    // Verify RGBA byte at (159, 0) is pure green.
+    assert_eq!(&rgba[159 * 4..159 * 4 + 4], &[0, 255, 0, 255]);
+
+    // Manual override to Portrait 128x160 re-blits immediately.
+    bus.set_panel_layout(PanelLayout::Portrait128x160);
+    let (pw, ph) = bus.display.gc9106.to_rgba8(&mut rgba);
+    assert_eq!((pw, ph), (128, 160));
+    assert_eq!(rgba.len(), 128 * 160 * 4);
+
+    // Manual override back to Landscape 160x128 restores x=159.
+    bus.set_panel_layout(PanelLayout::Landscape160x128);
+    assert_eq!(bus.display.gc9106.framebuffer[159], 0x07E0);
+
+    // MADCTL MV bit (0x20) triggers 160x128 in Auto mode even without LCDC.
+    bus.display.gc9106.layout_mode = PanelLayout::Auto;
+    bus.write16(0x6000_0000, 0x36);
+    bus.write16(0x6002_0000, 0x60); // MV | MX
+    assert_eq!((bus.display.gc9106.fb_width, bus.display.gc9106.fb_height), (160, 128));
+}
+
+#[test]
+fn auto_dpad_rotation_for_landscape_madctl_and_override() {
+    use sc6531e_emu::ui::{DpadDir, KeyRotation, Orientation, effective_dpad_orientation};
+
+    // Portrait 128x160 -> 0° identity.
+    let p = effective_dpad_orientation(Orientation::Deg0, KeyRotation::Auto, 128, 160, 0x00);
+    assert_eq!(p, Orientation::Deg0);
+
+    // Landscape 160x128 with MADCTL 0x60 (MV|MX, fpdoom --rotate 3) + Rotate 0° -> 90° CCW.
+    let d3 = effective_dpad_orientation(Orientation::Deg0, KeyRotation::Auto, 160, 128, 0x60);
+    assert_eq!(d3, Orientation::Deg270Cw);
+    assert_eq!(d3.remap_dpad(DpadDir::Up), key_code::RIGHT);
+    assert_eq!(d3.remap_dpad(DpadDir::Down), key_code::LEFT);
+    assert_eq!(d3.remap_dpad(DpadDir::Left), key_code::UP);
+    assert_eq!(d3.remap_dpad(DpadDir::Right), key_code::DOWN);
+
+    // Landscape 160x128 with MADCTL 0xA0 (MV|MY, fpdoom --rotate 1) -> 90° CW.
+    let d1 = effective_dpad_orientation(Orientation::Deg0, KeyRotation::Auto, 160, 128, 0xA0);
+    assert_eq!(d1, Orientation::Deg90Cw);
+    assert_eq!(d1.remap_dpad(DpadDir::Up), key_code::LEFT);
+    assert_eq!(d1.remap_dpad(DpadDir::Right), key_code::UP);
+
+    // Composition with manual Rotate: F2 adds quarter-turns mod 4 (90° CW + 90° CCW = 0°).
+    let composed =
+        effective_dpad_orientation(Orientation::Deg90Cw, KeyRotation::Auto, 160, 128, 0x60);
+    assert_eq!(composed, Orientation::Deg0);
+
+    // Manual KeyRot override ignores screen rotation & MADCTL.
+    let ov = effective_dpad_orientation(
+        Orientation::Deg90Cw,
+        KeyRotation::Fixed(Orientation::Deg180),
+        160,
+        128,
+        0x60,
+    );
+    assert_eq!(ov, Orientation::Deg180);
+}
+
+#[test]
+fn unhandled_mmio_is_deduplicated() {
+    let mut bus = Sc6531eBus::new();
+    bus.print_unhandled = false;
+    bus.current_pc = 0x1400_0040;
+    assert_eq!(bus.read32(0x8F00_0010), 0);
+    assert_eq!(bus.read32(0x8F00_0010), 0); // duplicate (pc, addr, R)
+    bus.write32(0x8F00_0010, 1); // distinct (is_write = true)
+    assert_eq!(bus.unhandled_count(), 2);
+}
+
+#[test]
+fn sdio0_clock_stable_reset_and_no_card_timeout() {
+    let mut bus = Sc6531eBus::new();
+    bus.sdio.log_unhandled = false;
+
+    // Writing SD_CLK_EN (bit 2) sets INTERNAL_CLK_STABLE (bit 1) immediately.
+    bus.write32(0x2070_002C, 0x04);
+    let clk = bus.read32(0x2070_002C);
+    assert_ne!(clk & 0x02, 0, "INTERNAL_CLK_STABLE must be set when clock enabled");
+    assert_ne!(clk & 0x04, 0);
+
+    // Writing SW reset bits (24..=26) auto-clears them immediately.
+    bus.write32(0x2070_002C, 0x0700_0004);
+    let after_rst = bus.read32(0x2070_002C);
+    assert_eq!(after_rst & 0x0700_0000, 0, "SW reset bits must auto-clear");
+    assert_ne!(after_rst & 0x02, 0);
+
+    // Disabling both clock enable bits clears clock-stable.
+    bus.write32(0x2070_002C, 0x00);
+    assert_eq!(bus.read32(0x2070_002C) & 0x02, 0);
+
+    // Issuing a command with no card reports ERR_INT (15) | CMD_TIMEOUT (16).
+    bus.write32(0x2070_0008, 0x0000_01AA);
+    bus.write32(0x2070_000C, 0x0802_0000);
+    let sts = bus.read32(0x2070_0030);
+    assert_ne!(sts & (1 << 15), 0);
+    assert_ne!(sts & (1 << 16), 0);
+
+    // INT_STATUS is W1C.
+    bus.write32(0x2070_0030, (1 << 15) | (1 << 16));
+    assert_eq!(bus.read32(0x2070_0030), 0);
+}
+
+#[test]
+fn sdio0_sdma_cmd17_read_and_cmd24_write() {
+    let mut bus = Sc6531eBus::new();
+    bus.sdio.log_unhandled = false;
+
+    // 4-sector (2 KiB) mock SD card image with distinct pattern in sector 0 & 1.
+    let mut img = vec![0u8; 2048];
+    img[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    img[512..516].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    bus.sdio.load_image(img);
+
+    // Card init quick check: CMD55 -> ACMD41 returns SDHC OCR ready.
+    bus.write32(0x2070_0008, 0);
+    bus.write32(0x2070_000C, 55 << 24);
+    bus.write32(0x2070_0030, 0xFFFF_FFFF);
+    bus.write32(0x2070_000C, 41 << 24);
+    assert_eq!(bus.read32(0x2070_0010), 0xC0FF_8000);
+    bus.write32(0x2070_0030, 0xFFFF_FFFF);
+
+    // CMD17: read sector 0 into PSRAM 0x1400_1000 via SDMA.
+    bus.write32(0x2070_0000, mem_map::PSRAM_ALIAS_BASE + 0x1000);
+    bus.write32(0x2070_0004, (1 << 16) | 512);
+    bus.write32(0x2070_0008, 0);
+    bus.write32(0x2070_000C, 17 << 24);
+    assert_eq!(bus.read32(0x2070_0030) & 0x3, 0x3);
+    assert_eq!(bus.read32(0x2070_0010), 0x0000_0900);
+    assert_eq!(bus.read32(mem_map::PSRAM_BASE + 0x1000), 0xDEAD_BEEF);
+    assert_eq!(bus.read8(mem_map::PSRAM_ALIAS_BASE + 0x11FE), 0x55);
+    assert_eq!(bus.read8(mem_map::PSRAM_ALIAS_BASE + 0x11FF), 0xAA);
+
+    // CMD24: write 512 bytes from PSRAM 0x0400_2000 into sector 1.
+    bus.write32(0x2070_0030, 0xFFFF_FFFF);
+    bus.write32(mem_map::PSRAM_BASE + 0x2000, 0xCAFE_F00D);
+    bus.write32(0x2070_0000, mem_map::PSRAM_BASE + 0x2000);
+    bus.write32(0x2070_0004, (1 << 16) | 512);
+    bus.write32(0x2070_0008, 1);
+    bus.write32(0x2070_000C, 24 << 24);
+    assert_eq!(bus.read32(0x2070_0030) & 0x3, 0x3);
+    let img_ref = bus.sdio.image.as_ref().unwrap();
+    assert_eq!(
+        u32::from_le_bytes([img_ref[512], img_ref[513], img_ref[514], img_ref[515]]),
+        0xCAFE_F00D
+    );
+}
+
+#[test]
+fn sdio0_cmd24_write_persists_to_backing_file() {
+    let tmp_path = std::env::temp_dir().join(format!(
+        "sc6531e_sdio_persist_{}.img",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+    std::fs::write(&tmp_path, vec![0u8; 2048]).expect("create temp sd image");
+
+    let mut bus = Sc6531eBus::new();
+    bus.sdio.log_unhandled = false;
+    bus.sdio.load_image_file(&tmp_path).expect("load sd image file");
+
+    // CMD24: write 512 bytes from PSRAM 0x0400_3000 to sector 2 (offset 1024).
+    bus.write32(mem_map::PSRAM_BASE + 0x3000, 0x1357_9BDF);
+    bus.write32(mem_map::PSRAM_BASE + 0x31FC, 0x2468_ACE0);
+    bus.write32(0x2070_0000, mem_map::PSRAM_BASE + 0x3000);
+    bus.write32(0x2070_0004, (1 << 16) | 512);
+    bus.write32(0x2070_0008, 2);
+    bus.write32(0x2070_000C, 24 << 24);
+    assert_eq!(bus.read32(0x2070_0030) & 0x3, 0x3);
+
+    // Read directly from disk before dropping `bus` to verify immediate persistence.
+    let on_disk = std::fs::read(&tmp_path).expect("read temp sd image");
+    assert_eq!(
+        u32::from_le_bytes([on_disk[1024], on_disk[1025], on_disk[1026], on_disk[1027]]),
+        0x1357_9BDF
+    );
+    assert_eq!(
+        u32::from_le_bytes([on_disk[1532], on_disk[1533], on_disk[1534], on_disk[1535]]),
+        0x2468_ACE0
+    );
+    // Neighboring sectors must remain untouched.
+    assert_eq!(on_disk[0], 0);
+    assert_eq!(on_disk[1536], 0);
+
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn gc9106_rddid_and_rdid4_readback() {
+    let mut bus = Sc6531eBus::new();
+    let cmd = 0x6000_0000u32;
+    let dat = 0x6002_0000u32;
+
+    for opcode in [0x04u16, 0xD3u16] {
+        bus.write16(cmd, opcode);
+        assert_eq!(bus.read16(dat), 0x00); // dummy
+        assert_eq!(bus.read16(dat), 0x00); // ID1
+        assert_eq!(bus.read16(dat), 0x91); // ID2
+        assert_eq!(bus.read16(dat), 0x06); // ID3
+        assert_eq!(bus.read16(dat), 0x00);
+    }
+}
+
+#[test]
+fn zipdec_sprd_lzma_decompress_and_status() {
+    let mut bus = Sc6531eBus::new();
+
+    // If the real SC6531E firmware dump + extracted reference are present on this
+    // machine, verify byte-for-byte decompression of the actual 0x5A block at 0x342B9C.
+    let flash_path = "/home/amorphn/original_firmware_backup/flash.bin";
+    let ref_path =
+        "/home/amorphn/.gemini/antigravity/scratch/sc6531e-rtos-analysis/extracted/psram_04000000.bin";
+    if let (Ok(flash), Ok(expected)) = (std::fs::read(flash_path), std::fs::read(ref_path)) {
+        bus.load_flash(&flash);
+        bus.write32(0x20E0_000C, mem_map::NOR_ALIAS_BASE + 0x342B9C);
+        bus.write32(0x20E0_0014, 0x0002_C59F);
+        bus.write32(0x20E0_0010, mem_map::PSRAM_ALIAS_BASE + 0xBA4C);
+        bus.write32(0x20E0_0018, expected.len() as u32);
+        bus.write32(0x20E0_0008, 0x1F00); // clear INT_STS bits 28..24
+        bus.write32(0x20E0_0000, 1); // START
+
+        assert_eq!(bus.read32(0x20E0_0008) & 0x1F00_0000, 0x0100_0000);
+        assert_eq!(bus.read32(0x20E0_0030), expected.len() as u32);
+
+        let dst_off = 0xBA4C;
+        assert_eq!(
+            &bus.psram[dst_off..dst_off + expected.len()],
+            expected.as_slice(),
+            "decompressed SC6531E kernel must match reference byte-for-byte"
+        );
+
+        // Verify clearing INT_STS via 0x1F00 write.
+        bus.write32(0x20E0_0008, 0x1F00);
+        assert_eq!(bus.read32(0x20E0_0008) & 0x1F00_0000, 0);
+    } else {
+        // Fallback sanity test for CI/environments without the ROM dump.
+        let src = vec![0x5Au8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        bus.load_bytes(mem_map::PSRAM_BASE, &src).unwrap();
+        bus.write32(0x20E0_000C, mem_map::PSRAM_BASE);
+        bus.write32(0x20E0_0014, src.len() as u32);
+        bus.write32(0x20E0_0010, mem_map::PSRAM_BASE + 0x100);
+        bus.write32(0x20E0_0018, 4);
+        bus.write32(0x20E0_0000, 1);
+        assert_eq!(bus.read32(0x20E0_0008) & 0x1F00_0000, 0x0100_0000);
+        assert_eq!(bus.read32(0x20E0_0030), 4);
+    }
+}
+
+#[test]
+fn syst_value_debounce_and_pinmux_rw() {
+    let mut bus = Sc6531eBus::new();
+
+    // SYST_VALUE (0x8100_300C) must NOT change on back-to-back reads.
+    let s0 = bus.read32(0x8100_300C);
+    let s1 = bus.read32(0x8100_300C);
+    assert_eq!(s0, s1);
+
+    // Advances strictly when CPU cycles tick.
+    bus.tick(bus.timer.syst_cycles_per_ms * 5);
+    assert_eq!(bus.read32(0x8100_300C), s0 + 5);
+    assert_eq!(bus.read32(0x8100_300C), s0 + 5);
+
+    // Pinmux (0x8C00_0004) R/W readback without unhandled MMIO hit.
+    bus.print_unhandled = false;
+    bus.write32(0x8C00_0004, 0x0000_0043);
+    assert_eq!(bus.read32(0x8C00_0004), 0x0000_0043);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn spi1_flush_status_bits_and_lcm_tx_to_gc9106() {
+    let mut bus = Sc6531eBus::new();
+
+    // SPI1/LCM flush status bits used by retris.bin (0x14008898..0x140088B4).
+    assert_ne!(bus.read32(0x2080_0028) & (1 << 8), 0, "bit 8 TX_FIFO_REALLY_EMPTY");
+    let sts3 = bus.read32(0x2080_0034);
+    assert_ne!(sts3 & (1 << 7), 0, "bit 7 TX_FIFO_EMPTY");
+    assert_eq!(sts3 & (1 << 8), 0, "bit 8 must be 0 (not busy)");
+
+    // SPI1 (0x6900_0000) status bits used by retris.bin's spi_flush/spi_recv.
+    assert_ne!(bus.read32(0x6900_0028) & (1 << 8), 0);
+    let spi_sts2 = bus.read32(0x6900_0034);
+    assert_ne!(spi_sts2 & (1 << 7), 0);
+    assert_eq!(spi_sts2 & (1 << 8), 0);
+    assert_eq!(spi_sts2 & (1 << 5), 0);
+
+    // SPI1 TX command (bit 15 of +0x54 = 0) + data (bit 15 = 1) -> GC9106 pixel write.
+    bus.write32(0x6900_0064, 0x2); // TX-only
+    bus.write32(0x6900_0054, 0x0000); // cmd
+    bus.write32(0x6900_0000, 0x2A);
+    bus.write32(0x6900_0054, 0x8000); // data
+    for b in [0u32, 0, 0, 0] {
+        bus.write32(0x6900_0000, b);
+    }
+    bus.write32(0x6900_0054, 0x0000);
+    bus.write32(0x6900_0000, 0x2B);
+    bus.write32(0x6900_0054, 0x8000);
+    for b in [0u32, 0, 0, 0] {
+        bus.write32(0x6900_0000, b);
+    }
+    bus.write32(0x6900_0054, 0x0000);
+    bus.write32(0x6900_0000, 0x2C);
+    bus.write32(0x6900_0054, 0x8000);
+    bus.write32(0x6900_0000, 0xF8);
+    bus.write32(0x6900_0000, 0x00);
+    assert_eq!(bus.display.gc9106.framebuffer[0], 0xF800);
+
+    // Writing a 1x1 pixel through the LCM window updates GC9106 framebuffer.
+    bus.write16(0x6000_0000, 0x2A);
+    for b in [0u16, 0, 0, 0] {
+        bus.write16(0x6002_0000, b);
+    }
+    bus.write16(0x6000_0000, 0x2B);
+    for b in [0u16, 0, 0, 0] {
+        bus.write16(0x6002_0000, b);
+    }
+    bus.write16(0x6000_0000, 0x2C);
+    bus.write16(0x6002_0000, 0x07E0);
+    assert_eq!(bus.display.gc9106.framebuffer[0], 0x07E0);
+}
+
+#[test]
+fn usb_udc_rw_and_intc_stub() {
+    let mut bus = Sc6531eBus::new();
+    bus.print_unhandled = false;
+
+    // USB/UDC (0x9000_0000..=0x9000_0FFF): enable bit and EP config persist across R/W.
+    assert_eq!(bus.read32(0x9000_0000), 0);
+    bus.write32(0x9000_0000, 0x0000_0002);
+    let cur = bus.read32(0x9000_0000);
+    bus.write32(0x9000_0000, cur | 0x01);
+    assert_eq!(bus.read32(0x9000_0000), 0x0000_0003);
+
+    bus.write32(0x9000_0100, 0x0004_0000);
+    bus.write32(0x9000_014C, 0x0000_0200);
+    bus.write32(0x9000_0028, 0x0000_000F);
+    assert_eq!(bus.read32(0x9000_0100), 0x0004_0000);
+    assert_eq!(bus.read32(0x9000_014C), 0x0000_0200);
+    assert_eq!(bus.read32(0x9000_0028), 0x0000_000F);
+
+    // INTC0/INTC1 (0x8000_0000..=0x8000_1FFF): no pending IRQs in Stage 1.
+    assert_eq!(bus.read32(0x8000_0004), 0);
+    assert_eq!(bus.read32(0x8000_1004), 0);
+    bus.write32(0x8000_1008, 0xFFFF_FFFF);
+    assert_eq!(bus.read32(0x8000_1004), 0);
+
+    assert_eq!(bus.unhandled_count(), 0);
+}

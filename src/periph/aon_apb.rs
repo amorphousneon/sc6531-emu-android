@@ -1,0 +1,54 @@
+//! AON_APB / Global Registers (`0x8B00_0000`) including SC6531E Chip ID.
+
+use std::collections::HashMap;
+
+pub const CHIP_ID_0: u32 = 0x3632_0000; // +0x35C
+pub const CHIP_ID_1: u32 = 0x5343_3635; // +0x360 ("SC65")
+pub const CHIP_ID_2: u32 = 0x0000_0001; // +0x364
+
+/// Spreadtrum AON_APB register block supporting `+0x1000` (SET) and `+0x2000` (CLR) aliases.
+#[derive(Clone, Debug, Default)]
+pub struct AonApb {
+    regs: HashMap<u32, u32>,
+}
+
+impl AonApb {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn read32(&self, offset: u32) -> u32 {
+        let base_off = normalize_offset(offset);
+        match base_off {
+            0x35C => CHIP_ID_0,
+            0x360 => CHIP_ID_1,
+            0x364 => CHIP_ID_2,
+            _ => *self.regs.get(&base_off).unwrap_or(&0),
+        }
+    }
+
+    pub fn write32(&mut self, offset: u32, val: u32) {
+        if (0x1000..0x2000).contains(&offset) {
+            let base_off = offset - 0x1000;
+            let entry = self.regs.entry(base_off).or_insert(0);
+            *entry |= val;
+        } else if (0x2000..0x3000).contains(&offset) {
+            let base_off = offset - 0x2000;
+            let entry = self.regs.entry(base_off).or_insert(0);
+            *entry &= !val;
+        } else {
+            self.regs.insert(offset, val);
+        }
+    }
+}
+
+#[inline]
+fn normalize_offset(offset: u32) -> u32 {
+    if (0x1000..0x2000).contains(&offset) {
+        offset - 0x1000
+    } else if (0x2000..0x3000).contains(&offset) {
+        offset - 0x2000
+    } else {
+        offset
+    }
+}

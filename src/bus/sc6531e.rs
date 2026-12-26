@@ -1,0 +1,487 @@
+//! SC6531E (itel i2163) system bus with Stage-1 peripherals and deduplicated MMIO tracing.
+
+use crate::bus::{Bus, mem_map};
+use crate::periph::display::LcdcRefresh;
+use crate::periph::sdio::SdioAction;
+use crate::periph::{
+    Adi, AhbClks, AonApb, AonTimer, CgaClks, Display, Keypad, PanelLayout, Pinmux, Sdio, Smc,
+    UsbUdc, ZipAction, ZipDec, sprd_lzma_decompress,
+};
+use std::collections::HashSet;
+
+pub struct Sc6531eBus {
+    pub nor: Vec<u8>,
+    pub psram: Vec<u8>,
+    pub sram: Vec<u8>,
+
+    pub aon_apb: AonApb,
+    pub ahb_clks: AhbClks,
+    pub cga_clks: CgaClks,
+    pub timer: AonTimer,
+    pub adi: Adi,
+    pub display: Display,
+    pub keypad: Keypad,
+    pub pinmux: Pinmux,
+    pub sdio: Sdio,
+    pub smc: Smc,
+    pub usb: UsbUdc,
+    pub zip: ZipDec,
+
+    /// Current instruction PC (set before each `Cpu::step`) for MMIO trace logs.
+    pub current_pc: u32,
+    /// If true, emit newly encountered unhandled MMIO hits to stderr immediately.
+    pub print_unhandled: bool,
+    unhandled_seen: HashSet<(u32, u32, bool)>,
+    pub unhandled_log: Vec<String>,
+}
+
+impl Default for Sc6531eBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sc6531eBus {
+    pub fn new() -> Self {
+        Self {
+            nor: vec![0u8; mem_map::NOR_SIZE],
+            psram: vec![0u8; mem_map::PSRAM_SIZE],
+            sram: vec![0u8; mem_map::SRAM_SIZE],
+            aon_apb: AonApb::new(),
+            ahb_clks: AhbClks::new(),
+            cga_clks: CgaClks::new(),
+            timer: AonTimer::new(),
+            adi: Adi::new(),
+            display: Display::new(),
+            keypad: Keypad::new(),
+            pinmux: Pinmux::new(),
+            sdio: Sdio::new(),
+            smc: Smc::new(),
+            usb: UsbUdc::new(),
+            zip: ZipDec::new(),
+            current_pc: 0,
+            print_unhandled: true,
+            unhandled_seen: HashSet::new(),
+            unhandled_log: Vec::new(),
+        }
+    }
+
+    /// Load a NOR flash dump (4 MiB, or first 4 MiB of a 16 MiB mirrored dump).
+    pub fn load_flash(&mut self, data: &[u8]) {
+        let len = data.len().min(mem_map::NOR_SIZE);
+        self.nor[..len].copy_from_slice(&data[..len]);
+    }
+
+    /// Load a payload binary directly into PSRAM (or alias `0x1400_0000`) or SRAM.
+    pub fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
+        if let Some(off) = psram_offset(addr) {
+            let end = off.checked_add(data.len()).ok_or("payload overflows address")?;
+            if end > self.psram.len() {
+                return Err(format!(
+                    "payload ({} bytes) exceeds 4 MiB PSRAM at 0x{addr:08X}",
+                    data.len()
+                ));
+            }
+            self.psram[off..end].copy_from_slice(data);
+            Ok(())
+        } else if (mem_map::SRAM_BASE..mem_map::SRAM_BASE + mem_map::SRAM_SIZE as u32)
+            .contains(&addr)
+        {
+            let off = (addr - mem_map::SRAM_BASE) as usize;
+            let end = off + data.len();
+            if end > self.sram.len() {
+                return Err(format!(
+                    "payload ({} bytes) exceeds 128 KiB SRAM at 0x{addr:08X}",
+                    data.len()
+                ));
+            }
+            self.sram[off..end].copy_from_slice(data);
+            Ok(())
+        } else {
+            Err(format!("unsupported load address 0x{addr:08X}"))
+        }
+    }
+
+    /// Advance timed peripherals by `cycles` CPU cycles.
+    #[inline]
+    pub fn tick(&mut self, cycles: u32) {
+        self.timer.tick(cycles);
+    }
+
+    /// Number of unique `(pc, addr, is_write)` unhandled MMIO sites recorded.
+    pub fn unhandled_count(&self) -> usize {
+        self.unhandled_log.len()
+    }
+
+    fn log_unhandled(&mut self, is_write: bool, width: u8, addr: u32, val: u32) {
+        if !is_mmio_space(addr) {
+            return;
+        }
+        let key = (self.current_pc, addr, is_write);
+        if self.unhandled_seen.insert(key) {
+            let dir = if is_write { "W" } else { "R" };
+            let line = format!(
+                "[MMIO UNHANDLED {dir}{width}] pc=0x{:08X} addr=0x{addr:08X} val=0x{val:08X}",
+                self.current_pc
+            );
+            if self.print_unhandled {
+                eprintln!("{line}");
+            }
+            self.unhandled_log.push(line);
+        }
+    }
+
+    fn mmio_read32(&mut self, addr: u32) -> u32 {
+        match addr {
+            0x2000_0000..=0x2000_0FFF => self.smc.read32(addr - mem_map::SMC_BASE),
+            0x2050_0000..=0x2050_FFFF => self.ahb_clks.read32(addr - mem_map::AHB_CLK_BASE),
+            0x2070_0000..=0x2070_0FFF => self.sdio.read32(addr - mem_map::SDIO0_BASE),
+            0x2080_0000..=0x2080_FFFF => self.display.lcm.read32(addr - mem_map::SPI1_LCM_BASE),
+            0x20D0_0000..=0x20D0_FFFF => self.display.lcdc.read32(addr - mem_map::LCDC_BASE),
+            0x20E0_0000..=0x20E0_0FFF => self.zip.read32(addr - mem_map::ZIPDEC_BASE),
+            0x6000_0000..=0x60FF_FFFF => self.display.window_read16(addr) as u32,
+            0x6900_0000..=0x6900_0FFF => self.display.spi1_read32(addr - mem_map::SPI1_BASE),
+            0x8000_0000..=0x8000_1FFF => 0, // INTC0/INTC1: no pending IRQs in Stage 1
+            0x8100_0000..=0x8100_FFFF => self.timer.read32(addr - mem_map::AON_TIMER_BASE),
+            0x8200_0000..=0x8200_23FF => self.adi.read32(addr - mem_map::ADI_BASE),
+            0x8300_0000..=0x8300_00FF => 0, // UART0: TX FIFO empty / RX empty
+            0x8700_0000..=0x8700_FFFF => self.keypad.read32(addr - mem_map::KEYPAD_BASE),
+            0x8B00_0000..=0x8B00_FFFF => self.aon_apb.read32(addr - mem_map::AON_APB_BASE),
+            0x8C00_0000..=0x8C00_0FFF => self.pinmux.read32(addr - mem_map::PINMUX_BASE),
+            0x8D20_0000..=0x8D20_FFFF => self.cga_clks.read32(addr - mem_map::CLK_GEN_BASE),
+            0x9000_0000..=0x9000_0FFF => self.usb.read32(addr - mem_map::USB_BASE),
+            _ => {
+                self.log_unhandled(false, 32, addr, 0);
+                0
+            }
+        }
+    }
+
+    fn mmio_write32(&mut self, addr: u32, val: u32) {
+        match addr {
+            0x2000_0000..=0x2000_0FFF => self.smc.write32(addr - mem_map::SMC_BASE, val),
+            0x2050_0000..=0x2050_FFFF => self.ahb_clks.write32(addr - mem_map::AHB_CLK_BASE, val),
+            0x2070_0000..=0x2070_0FFF => {
+                let action = self.sdio.write32(addr - mem_map::SDIO0_BASE, val);
+                self.handle_sdio_action(action);
+            }
+            0x2080_0000..=0x2080_FFFF => {
+                self.display.lcm.write32(addr - mem_map::SPI1_LCM_BASE, val);
+            }
+            0x20D0_0000..=0x20D0_FFFF => {
+                if let Some(refresh) = self.display.lcdc.write32(addr - mem_map::LCDC_BASE, val) {
+                    self.copy_lcdc_framebuffer(refresh);
+                }
+            }
+            0x20E0_0000..=0x20E0_0FFF => {
+                if let Some(action) = self.zip.write32(addr - mem_map::ZIPDEC_BASE, val) {
+                    self.handle_zip_action(action);
+                }
+            }
+            0x6000_0000..=0x60FF_FFFF => self.display.window_write16(addr, val as u16),
+            0x6900_0000..=0x6900_0FFF => self.display.spi1_write32(addr - mem_map::SPI1_BASE, val),
+            0x8000_0000..=0x8000_1FFF => {} // INTC0/INTC1 stub (Stage 2)
+            0x8100_0000..=0x8100_FFFF => self.timer.write32(addr - mem_map::AON_TIMER_BASE, val),
+            0x8200_0000..=0x8200_23FF => self.adi.write32(addr - mem_map::ADI_BASE, val),
+            0x8300_0000 => {
+                // UART0 TX byte -> stderr console output.
+                let ch = (val & 0xFF) as u8;
+                eprint!("{}", ch as char);
+            }
+            0x8300_0004..=0x8300_00FF => {} // UART0 config/status stub
+            0x8700_0000..=0x8700_FFFF => self.keypad.write32(addr - mem_map::KEYPAD_BASE, val),
+            0x8B00_0000..=0x8B00_FFFF => self.aon_apb.write32(addr - mem_map::AON_APB_BASE, val),
+            0x8C00_0000..=0x8C00_0FFF => self.pinmux.write32(addr - mem_map::PINMUX_BASE, val),
+            0x8D20_0000..=0x8D20_FFFF => self.cga_clks.write32(addr - mem_map::CLK_GEN_BASE, val),
+            0x9000_0000..=0x9000_0FFF => self.usb.write32(addr - mem_map::USB_BASE, val),
+            _ => self.log_unhandled(true, 32, addr, val),
+        }
+    }
+
+    fn handle_zip_action(&mut self, action: ZipAction) {
+        let mut src = vec![0u8; action.src_len];
+        for (i, slot) in src.iter_mut().enumerate() {
+            *slot = self
+                .read_ram8(action.src_addr.wrapping_add(i as u32))
+                .unwrap_or(0);
+        }
+        let decompressed = sprd_lzma_decompress(&src, action.dst_len);
+        for (i, &b) in decompressed.iter().enumerate() {
+            self.write_ram8(action.dst_addr.wrapping_add(i as u32), b);
+        }
+        let ok = decompressed.len() == action.dst_len;
+        self.zip.finish(decompressed.len(), ok);
+    }
+
+    fn handle_sdio_action(&mut self, action: SdioAction) {
+        match action {
+            SdioAction::None => {}
+            SdioAction::Read {
+                sdma_addr,
+                byte_offset,
+                len,
+            } => {
+                let mut buf = vec![0u8; len];
+                if let Some(img) = &self.sdio.image {
+                    let start = byte_offset as usize;
+                    if start < img.len() {
+                        let copy_len = (img.len() - start).min(len);
+                        buf[..copy_len].copy_from_slice(&img[start..start + copy_len]);
+                    }
+                }
+                for (i, b) in buf.into_iter().enumerate() {
+                    self.write_ram8(sdma_addr.wrapping_add(i as u32), b);
+                }
+            }
+            SdioAction::Write {
+                sdma_addr,
+                byte_offset,
+                len,
+            } => {
+                let mut buf = vec![0u8; len];
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = self
+                        .read_ram8(sdma_addr.wrapping_add(i as u32))
+                        .unwrap_or(0);
+                }
+                self.sdio.write_sectors(byte_offset, &buf);
+            }
+        }
+    }
+
+    /// Set panel geometry mode (`Auto` / `128×160` / `160×128`) and re-blit
+    /// the last LCDC refresh immediately so UI toggles take effect right away.
+    pub fn set_panel_layout(&mut self, layout: PanelLayout) {
+        self.display.gc9106.layout_mode = layout;
+        if let Some(last) = self.display.lcdc.last_refresh {
+            self.copy_lcdc_framebuffer(last);
+        } else {
+            let (w, h) = self.display.gc9106.effective_dims(0);
+            self.display.gc9106.set_dims(w, h);
+        }
+    }
+
+    fn copy_lcdc_framebuffer(&mut self, r: LcdcRefresh) {
+        let (fb_w, fb_h) = self
+            .display
+            .gc9106
+            .effective_dims(r.disp_w.max(r.width));
+        self.display.gc9106.set_dims(fb_w, fb_h);
+
+        // Clear full active panel to bg_color so unused/out-of-rect rows never show stale pixels.
+        let total = fb_w * fb_h;
+        self.display.gc9106.framebuffer[..total].fill(r.bg_color);
+        if r.layer_enabled {
+            for y in 0..r.height {
+                let dy = r.dst_y + y;
+                if dy >= fb_h {
+                    break;
+                }
+                for x in 0..r.width {
+                    let dx = r.dst_x + x;
+                    if dx >= fb_w {
+                        break;
+                    }
+                    let paddr = r.base_addr.wrapping_add(((y * r.pitch + x) * 2) as u32);
+                    let px = self.read_ram16(paddr);
+                    self.display.gc9106.framebuffer[dy * fb_w + dx] = px;
+                }
+            }
+        }
+        self.display.refreshed = true;
+    }
+
+    #[inline]
+    fn read_ram8(&self, addr: u32) -> Option<u8> {
+        if let Some(off) = nor_offset(addr) {
+            Some(self.nor[off])
+        } else if let Some(off) = psram_offset(addr) {
+            if self.smc.in_id_mode() {
+                match off {
+                    1 => return Some(crate::periph::smc::PSRAM_ID_BYTE1),
+                    2 => return Some(crate::periph::smc::PSRAM_ID_BYTE2),
+                    _ => return Some(0),
+                }
+            }
+            Some(self.psram[off])
+        } else if let Some(off) = sram_offset(addr) {
+            Some(self.sram[off])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn read_ram16(&self, addr: u32) -> u16 {
+        let lo = self.read_ram8(addr).unwrap_or(0) as u16;
+        let hi = self.read_ram8(addr.wrapping_add(1)).unwrap_or(0) as u16;
+        lo | (hi << 8)
+    }
+
+    #[inline]
+    fn write_ram8(&mut self, addr: u32, val: u8) -> bool {
+        if nor_offset(addr).is_some() {
+            // NOR flash is read-only.
+            true
+        } else if let Some(off) = psram_offset(addr) {
+            if !self.smc.in_id_mode() {
+                self.psram[off] = val;
+            }
+            true
+        } else if let Some(off) = sram_offset(addr) {
+            self.sram[off] = val;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Bus for Sc6531eBus {
+    fn read8(&mut self, addr: u32) -> u8 {
+        if let Some(b) = self.read_ram8(addr) {
+            return b;
+        }
+        let word = self.mmio_read32(addr & !3);
+        (word >> ((addr & 3) * 8)) as u8
+    }
+
+    fn read16(&mut self, addr: u32) -> u16 {
+        if let Some(lo) = self.read_ram8(addr) {
+            let hi = self.read_ram8(addr.wrapping_add(1)).unwrap_or(0);
+            return u16::from_le_bytes([lo, hi]);
+        }
+        if (0x8200_1400..=0x8200_23FF).contains(&addr) {
+            return self.adi.read16(addr - mem_map::ADI_BASE);
+        }
+        if (0x6000_0000..=0x60FF_FFFF).contains(&addr) {
+            return self.display.window_read16(addr);
+        }
+        let word = self.mmio_read32(addr & !3);
+        (word >> ((addr & 2) * 8)) as u16
+    }
+
+    fn read32(&mut self, addr: u32) -> u32 {
+        if let Some(o) = nor_offset(addr)
+            && o + 4 <= self.nor.len()
+        {
+            return u32::from_le_bytes([self.nor[o], self.nor[o + 1], self.nor[o + 2], self.nor[o + 3]]);
+        }
+        if let Some(o) = psram_offset(addr)
+            && o + 4 <= self.psram.len()
+        {
+            return u32::from_le_bytes([
+                self.psram[o],
+                self.psram[o + 1],
+                self.psram[o + 2],
+                self.psram[o + 3],
+            ]);
+        }
+        if let Some(o) = sram_offset(addr)
+            && o + 4 <= self.sram.len()
+        {
+            return u32::from_le_bytes([
+                self.sram[o],
+                self.sram[o + 1],
+                self.sram[o + 2],
+                self.sram[o + 3],
+            ]);
+        }
+        self.mmio_read32(addr)
+    }
+
+    fn write8(&mut self, addr: u32, val: u8) {
+        if self.write_ram8(addr, val) {
+            return;
+        }
+        if (0x6000_0000..=0x60FF_FFFF).contains(&addr) {
+            self.display.window_write8(addr, val);
+            return;
+        }
+        let shift = (addr & 3) * 8;
+        let cur = self.mmio_read32(addr & !3);
+        let next = (cur & !(0xFF << shift)) | ((val as u32) << shift);
+        self.mmio_write32(addr & !3, next);
+    }
+
+    fn write16(&mut self, addr: u32, val: u16) {
+        let [lo, hi] = val.to_le_bytes();
+        if self.write_ram8(addr, lo) {
+            self.write_ram8(addr.wrapping_add(1), hi);
+            return;
+        }
+        if (0x6000_0000..=0x60FF_FFFF).contains(&addr) {
+            self.display.window_write16(addr, val);
+            return;
+        }
+        if (0x8200_1400..=0x8200_23FF).contains(&addr) {
+            self.adi.write16(addr - mem_map::ADI_BASE, val);
+            return;
+        }
+        let shift = (addr & 2) * 8;
+        let cur = self.mmio_read32(addr & !3);
+        let next = (cur & !(0xFFFF << shift)) | ((val as u32) << shift);
+        self.mmio_write32(addr & !3, next);
+    }
+
+    fn write32(&mut self, addr: u32, val: u32) {
+        if nor_offset(addr).is_some() {
+            return;
+        }
+        if let Some(o) = psram_offset(addr)
+            && o + 4 <= self.psram.len()
+        {
+            self.psram[o..o + 4].copy_from_slice(&val.to_le_bytes());
+            return;
+        }
+        if let Some(o) = sram_offset(addr)
+            && o + 4 <= self.sram.len()
+        {
+            self.sram[o..o + 4].copy_from_slice(&val.to_le_bytes());
+            return;
+        }
+        self.mmio_write32(addr, val);
+    }
+}
+
+#[inline]
+fn nor_offset(addr: u32) -> Option<usize> {
+    if (mem_map::NOR_BASE..mem_map::NOR_BASE + mem_map::NOR_SIZE as u32).contains(&addr) {
+        Some((addr - mem_map::NOR_BASE) as usize)
+    } else if (mem_map::NOR_ALIAS_BASE..mem_map::NOR_ALIAS_BASE + mem_map::NOR_SIZE as u32)
+        .contains(&addr)
+    {
+        Some((addr - mem_map::NOR_ALIAS_BASE) as usize)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn psram_offset(addr: u32) -> Option<usize> {
+    if (mem_map::PSRAM_BASE..mem_map::PSRAM_BASE + mem_map::PSRAM_SIZE as u32).contains(&addr) {
+        Some((addr - mem_map::PSRAM_BASE) as usize)
+    } else if (mem_map::PSRAM_ALIAS_BASE..mem_map::PSRAM_ALIAS_BASE + mem_map::PSRAM_SIZE as u32)
+        .contains(&addr)
+    {
+        Some((addr - mem_map::PSRAM_ALIAS_BASE) as usize)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn sram_offset(addr: u32) -> Option<usize> {
+    if (mem_map::SRAM_BASE..mem_map::SRAM_BASE + mem_map::SRAM_SIZE as u32).contains(&addr) {
+        Some((addr - mem_map::SRAM_BASE) as usize)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_mmio_space(addr: u32) -> bool {
+    (0x2000_0000..=0x20FF_FFFF).contains(&addr)
+        || (0x6000_0000..=0x6FFF_FFFF).contains(&addr)
+        || (0x8000_0000..=0x90FF_FFFF).contains(&addr)
+}

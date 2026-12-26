@@ -1,0 +1,376 @@
+//! Spreadtrum SC6531E hardware LZMA/ZIP decompressor (`0x20E0_0000..=0x20E0_0FFF`).
+//!
+//! SC6531E's `ZIPDEC` engine uses a 13-byte `0x5A` LZMA header followed by a
+//! range-coded LZMA1 stream that **omits the `match_byte` literal tree** (using
+//! a single 1500-entry probability table). Standard `liblzma` fails after the
+//! first match because of this hardware quirk.
+//!
+//! Register map confirmed from `retris.bin` (`0x14007678..0x140076CE`):
+//! - `+0x00`: `START` (bit 0 = 1 starts decompression)
+//! - `+0x04`: `CTRL/CFG`
+//! - `+0x08`: `INT_STS` (bit 24 = `0x0100_0000` done; writing bits `12..8` clears `28..24`)
+//! - `+0x0C`: `SRC_ADDR`
+//! - `+0x10`: `DST_ADDR`
+//! - `+0x14`: `SRC_LEN`
+//! - `+0x18`: `DST_LEN`
+//! - `+0x30`: `DEC_LEN` (actual output byte count written)
+
+pub const REG_START: u32 = 0x00;
+pub const REG_CTRL: u32 = 0x04;
+pub const REG_INT_STS: u32 = 0x08;
+pub const REG_SRC_ADDR: u32 = 0x0C;
+pub const REG_DST_ADDR: u32 = 0x10;
+pub const REG_SRC_LEN: u32 = 0x14;
+pub const REG_DST_LEN: u32 = 0x18;
+pub const REG_DEC_LEN: u32 = 0x30;
+
+pub const INT_DONE: u32 = 1 << 24;
+pub const INT_ERR_MASK: u32 = 0x1E00_0000;
+
+/// DMA decompression request emitted on write of bit 0 to `REG_START`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ZipAction {
+    pub src_addr: u32,
+    pub dst_addr: u32,
+    pub src_len: usize,
+    pub dst_len: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ZipDec {
+    pub ctrl: u32,
+    pub int_sts: u32,
+    pub src_addr: u32,
+    pub dst_addr: u32,
+    pub src_len: u32,
+    pub dst_len: u32,
+    pub dec_len: u32,
+}
+
+impl ZipDec {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn read32(&self, offset: u32) -> u32 {
+        match offset {
+            REG_CTRL => self.ctrl,
+            REG_INT_STS => self.int_sts,
+            REG_SRC_ADDR => self.src_addr,
+            REG_DST_ADDR => self.dst_addr,
+            REG_SRC_LEN => self.src_len,
+            REG_DST_LEN => self.dst_len,
+            REG_DEC_LEN => self.dec_len,
+            _ => 0,
+        }
+    }
+
+    pub fn write32(&mut self, offset: u32, val: u32) -> Option<ZipAction> {
+        match offset {
+            REG_START => {
+                if (val & 1) != 0 {
+                    return Some(ZipAction {
+                        src_addr: self.src_addr,
+                        dst_addr: self.dst_addr,
+                        src_len: self.src_len as usize,
+                        dst_len: self.dst_len as usize,
+                    });
+                }
+                None
+            }
+            REG_CTRL => {
+                self.ctrl = val;
+                None
+            }
+            REG_INT_STS => {
+                // Writing bits 12..8 (`0x1F00`) clears status bits 28..24.
+                let clr = (val & 0x1F00) << 16;
+                self.int_sts &= !clr;
+                None
+            }
+            REG_SRC_ADDR => {
+                self.src_addr = val;
+                None
+            }
+            REG_DST_ADDR => {
+                self.dst_addr = val;
+                None
+            }
+            REG_SRC_LEN => {
+                self.src_len = val;
+                None
+            }
+            REG_DST_LEN => {
+                self.dst_len = val;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Record completion after `Sc6531eBus` runs `sprd_lzma_decompress`.
+    pub fn finish(&mut self, written: usize, ok: bool) {
+        self.dec_len = written as u32;
+        if ok {
+            self.int_sts = (self.int_sts & !INT_ERR_MASK) | INT_DONE;
+        } else {
+            // Signal error bit 25 (keeps `INT_STS & 0x1F00_0000 != INT_DONE`).
+            self.int_sts = (self.int_sts & !INT_ERR_MASK) | (1 << 25);
+        }
+    }
+}
+
+/// Decompress a Spreadtrum SC6531E hardware-ZIP `0x5A` LZMA stream
+/// (13-byte header + range-coded stream without `match_byte` literal tree).
+pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
+    if chunk.len() < 18 {
+        return Vec::new();
+    }
+    let data = &chunk[13..];
+    let mut code = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+    let mut pos = 5usize;
+    let mut rng = 0xFFFF_FFFFu32;
+    let mut probs = [1024u16; 1500];
+    let mut state = 0usize;
+    let (mut rep0, mut rep1, mut rep2, mut rep3) = (0usize, 0usize, 0usize, 0usize);
+    let mut out = Vec::with_capacity(expected_size);
+
+    #[inline]
+    fn norm(rng: &mut u32, code: &mut u32, data: &[u8], pos: &mut usize) {
+        if *rng < 0x0100_0000 {
+            *rng <<= 8;
+            let b = data.get(*pos).copied().unwrap_or(0) as u32;
+            *code = (*code << 8) | b;
+            *pos += 1;
+        }
+    }
+
+    #[inline]
+    fn bit(
+        probs: &mut [u16; 1500],
+        rng: &mut u32,
+        code: &mut u32,
+        data: &[u8],
+        pos: &mut usize,
+        idx: usize,
+    ) -> u32 {
+        let p = probs[idx] as u32;
+        let bound = (*rng >> 11) * p;
+        let b = if *code < bound {
+            *rng = bound;
+            probs[idx] = (p + ((2048 - p) >> 5)) as u16;
+            0
+        } else {
+            *rng = rng.wrapping_sub(bound);
+            *code = code.wrapping_sub(bound);
+            probs[idx] = (p - (p >> 5)) as u16;
+            1
+        };
+        norm(rng, code, data, pos);
+        b
+    }
+
+    #[inline]
+    fn bittree(
+        probs: &mut [u16; 1500],
+        rng: &mut u32,
+        code: &mut u32,
+        data: &[u8],
+        pos: &mut usize,
+        base: usize,
+        n: u32,
+    ) -> usize {
+        let mut m = 1usize;
+        for _ in 0..n {
+            m = (m << 1) | bit(probs, rng, code, data, pos, base + m) as usize;
+        }
+        m - (1 << n)
+    }
+
+    #[inline]
+    fn bittree_rev(
+        probs: &mut [u16; 1500],
+        rng: &mut u32,
+        code: &mut u32,
+        data: &[u8],
+        pos: &mut usize,
+        base: usize,
+        n: u32,
+    ) -> usize {
+        let mut m = 1usize;
+        let mut s = 0usize;
+        for i in 0..n {
+            let b = bit(probs, rng, code, data, pos, base + m) as usize;
+            m = (m << 1) | b;
+            s |= b << i;
+        }
+        s
+    }
+
+    #[inline]
+    fn direct_bits(rng: &mut u32, code: &mut u32, data: &[u8], pos: &mut usize, n: u32) -> usize {
+        let mut res = 0usize;
+        for _ in 0..n {
+            *rng >>= 1;
+            res <<= 1;
+            if *code >= *rng {
+                *code = code.wrapping_sub(*rng);
+                res |= 1;
+            }
+            norm(rng, code, data, pos);
+        }
+        res
+    }
+
+    #[inline]
+    fn decode_len(
+        probs: &mut [u16; 1500],
+        rng: &mut u32,
+        code: &mut u32,
+        data: &[u8],
+        pos: &mut usize,
+        base: usize,
+        ps: usize,
+    ) -> usize {
+        if bit(probs, rng, code, data, pos, base) == 0 {
+            bittree(probs, rng, code, data, pos, base + 2 + ps * 8, 3)
+        } else if bit(probs, rng, code, data, pos, base + 1) == 0 {
+            8 + bittree(probs, rng, code, data, pos, base + 34 + ps * 8, 3)
+        } else {
+            16 + bittree(probs, rng, code, data, pos, base + 66, 8)
+        }
+    }
+
+    while out.len() < expected_size {
+        let ps = out.len() & 3;
+        if bit(&mut probs, &mut rng, &mut code, data, &mut pos, state * 4 + ps) == 0 {
+            let mut sym = 1usize;
+            while sym < 0x100 {
+                let b = bit(&mut probs, &mut rng, &mut code, data, &mut pos, 144 + sym) as usize;
+                sym = (sym << 1) | b;
+            }
+            out.push((sym - 0x100) as u8);
+            state = if state < 4 {
+                0
+            } else if state < 10 {
+                state - 3
+            } else {
+                state - 6
+            };
+        } else {
+            let (length, next_state) =
+                if bit(&mut probs, &mut rng, &mut code, data, &mut pos, 48 + state) == 1 {
+                    if bit(&mut probs, &mut rng, &mut code, data, &mut pos, 60 + state) == 0 {
+                        if bit(
+                            &mut probs,
+                            &mut rng,
+                            &mut code,
+                            data,
+                            &mut pos,
+                            96 + state * 4 + ps,
+                        ) == 0
+                        {
+                            state = if state < 7 { 9 } else { 11 };
+                            let src_idx = out.len().saturating_sub(rep0 + 1);
+                            let b = out.get(src_idx).copied().unwrap_or(0);
+                            out.push(b);
+                            continue;
+                        }
+                        let len =
+                            2 + decode_len(&mut probs, &mut rng, &mut code, data, &mut pos, 722, ps);
+                        (len, if state < 7 { 8 } else { 11 })
+                    } else {
+                        let dist =
+                            if bit(&mut probs, &mut rng, &mut code, data, &mut pos, 72 + state) == 0
+                            {
+                                rep1
+                            } else {
+                                let d = if bit(
+                                    &mut probs,
+                                    &mut rng,
+                                    &mut code,
+                                    data,
+                                    &mut pos,
+                                    84 + state,
+                                ) == 0
+                                {
+                                    rep2
+                                } else {
+                                    let d3 = rep3;
+                                    rep3 = rep2;
+                                    d3
+                                };
+                                rep2 = rep1;
+                                d
+                            };
+                        rep1 = rep0;
+                        rep0 = dist;
+                        let len =
+                            2 + decode_len(&mut probs, &mut rng, &mut code, data, &mut pos, 722, ps);
+                        (len, if state < 7 { 8 } else { 11 })
+                    }
+                } else {
+                    rep3 = rep2;
+                    rep2 = rep1;
+                    rep1 = rep0;
+                    let len =
+                        2 + decode_len(&mut probs, &mut rng, &mut code, data, &mut pos, 400, ps);
+                    let ns = if state < 7 { 7 } else { 10 };
+                    let pslot = bittree(
+                        &mut probs,
+                        &mut rng,
+                        &mut code,
+                        data,
+                        &mut pos,
+                        1044 + (len - 2).min(3) * 64,
+                        6,
+                    );
+                    let dist = if pslot >= 4 {
+                        let nd = ((pslot >> 1) - 1) as u32;
+                        let mut d = (2 | (pslot & 1)) << nd;
+                        if pslot < 14 {
+                            d += bittree_rev(
+                                &mut probs,
+                                &mut rng,
+                                &mut code,
+                                data,
+                                &mut pos,
+                                1300 + d - pslot,
+                                nd,
+                            );
+                        } else {
+                            d += direct_bits(&mut rng, &mut code, data, &mut pos, nd - 4) << 4;
+                            d += bittree_rev(
+                                &mut probs,
+                                &mut rng,
+                                &mut code,
+                                data,
+                                &mut pos,
+                                1428,
+                                4,
+                            );
+                        }
+                        d
+                    } else {
+                        pslot
+                    };
+                    if dist == u32::MAX as usize {
+                        break;
+                    }
+                    rep0 = dist;
+                    (len, ns)
+                };
+
+            state = next_state;
+            for _ in 0..length {
+                if out.len() >= expected_size {
+                    break;
+                }
+                let src_idx = out.len().saturating_sub(rep0 + 1);
+                let b = out.get(src_idx).copied().unwrap_or(0);
+                out.push(b);
+            }
+        }
+    }
+    out
+}

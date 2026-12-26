@@ -1,0 +1,14 @@
+[package]
+name = "sc6531e-emu"
+version = "0.1.0"
+edition = "2024"
+description = "Standalone Spreadtrum/UNISOC SC6531E (itel i2163) emulator with a custom ARM926EJ-S core"
+license = "MIT"
+
+[dependencies]
+eframe = "0.27.2"
+egui = "0.27.2"
+
+[dev-dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
