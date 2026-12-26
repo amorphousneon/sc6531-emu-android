@@ -20,12 +20,15 @@ pub mod mem_map {
     pub const NOR_FDL1_BASE: u32 = 0x4000_4000;
 
     pub const SMC_BASE: u32 = 0x2000_0000;
+    pub const BUS_MON_BASE: u32 = 0x2040_0000;
     pub const AHB_CLK_BASE: u32 = 0x2050_0000;
     pub const SDIO0_BASE: u32 = 0x2070_0000;
     pub const SPI1_LCM_BASE: u32 = 0x2080_0000;
+    pub const SFC_BASE: u32 = 0x20A0_0000;
     pub const LCDC_BASE: u32 = 0x20D0_0000;
     pub const ZIPDEC_BASE: u32 = 0x20E0_0000;
     pub const LCM_WINDOW_BASE: u32 = 0x6000_0000;
+    pub const DSP_SHM_BASE: u32 = 0x3000_0000;
     pub const SPI1_BASE: u32 = 0x6900_0000;
 
     pub const INTC0_BASE: u32 = 0x8000_0000;
@@ -35,6 +38,7 @@ pub mod mem_map {
     pub const UART0_BASE: u32 = 0x8300_0000;
     pub const UART1_BASE: u32 = 0x8400_0000;
     pub const KEYPAD_BASE: u32 = 0x8700_0000;
+    pub const GPIO_BASE: u32 = 0x8A00_0000;
     pub const AON_APB_BASE: u32 = 0x8B00_0000;
     pub const PINMUX_BASE: u32 = 0x8C00_0000;
     pub const CLK_GEN_BASE: u32 = 0x8D20_0000;
@@ -52,6 +56,18 @@ pub trait Bus {
     fn write8(&mut self, addr: u32, val: u8);
     fn write16(&mut self, addr: u32, val: u16);
     fn write32(&mut self, addr: u32, val: u32);
+
+    /// Whether an unmasked IRQ line is asserted to the CPU.
+    #[inline]
+    fn irq_pending(&self) -> bool {
+        false
+    }
+
+    /// Whether an unmasked FIQ line is asserted to the CPU.
+    #[inline]
+    fn fiq_pending(&self) -> bool {
+        false
+    }
 }
 
 /// Memory access kind passed into the Stage 2 MMU translation hook.
@@ -154,6 +170,12 @@ impl<B: Bus, F: FnMut(&str)> Bus for TraceBus<B, F> {
     fn write32(&mut self, addr: u32, val: u32) {
         self.log(true, 32, addr, val);
         self.inner.write32(addr, val);
+    }
+    fn irq_pending(&self) -> bool {
+        self.inner.irq_pending()
+    }
+    fn fiq_pending(&self) -> bool {
+        self.inner.fiq_pending()
     }
 }
 

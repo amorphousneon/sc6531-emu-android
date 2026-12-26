@@ -85,7 +85,10 @@ fn adi_sc1161_fifo_and_indirect_read() {
     assert_eq!(rd_lo & 0xFFFF, 0xA000);
 
     bus.write32(0x8200_0008, 0x0004);
-    assert_eq!(bus.read32(0x8200_000C) & 0xFFFF, 0x1161);
+    let rd_hi = bus.read32(0x8200_000C);
+    assert_eq!(rd_hi & (1 << 31), 0, "not-busy bit 31 must be 0");
+    assert_eq!((rd_hi >> 16) & 0x0FFF, 0x0004, "ADI_RD_DATA must echo offset in bits 27..16");
+    assert_eq!(rd_hi & 0xFFFF, 0x1161);
 }
 
 #[test]
@@ -690,11 +693,389 @@ fn usb_udc_rw_and_intc_stub() {
     assert_eq!(bus.read32(0x9000_014C), 0x0000_0200);
     assert_eq!(bus.read32(0x9000_0028), 0x0000_000F);
 
-    // INTC0/INTC1 (0x8000_0000..=0x8000_1FFF): no pending IRQs in Stage 1.
+    // INTC0/INTC1 (0x8000_0000..=0x8000_1FFF): raw starts at 0, enable mask is R/W.
     assert_eq!(bus.read32(0x8000_0004), 0);
     assert_eq!(bus.read32(0x8000_1004), 0);
     bus.write32(0x8000_1008, 0xFFFF_FFFF);
     assert_eq!(bus.read32(0x8000_1004), 0);
+    assert_eq!(bus.read32(0x8000_1008), 0xFFFF_FFFF);
 
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn intc0_irq_enable_dispatch_and_subs_pc_lr_4_return() {
+    use sc6531e_emu::cpu::{Cpu, Cpsr, Mode};
+
+    let mut bus = Sc6531eBus::new();
+    let mut cpu = Cpu::new();
+
+    // Put a NOP-like instruction in PSRAM at 0x0400_0100 (MOV r0, #1) and
+    // an IRQ handler at NOR 0x0000_0018:
+    //   0x0000_0018: MOV r4, #0x42   (0xE3A0_4042)
+    //   0x0000_001C: SUBS PC, LR, #4 (0xE25E_F004)
+    let mut flash = vec![0u8; 0x100];
+    flash[0x18..0x1C].copy_from_slice(&0xE3A0_4042u32.to_le_bytes());
+    flash[0x1C..0x20].copy_from_slice(&0xE25E_F004u32.to_le_bytes());
+    bus.load_flash(&flash);
+    bus.write32(mem_map::PSRAM_BASE + 0x100, 0xE3A0_0001);
+
+    cpu.reset(mem_map::PSRAM_BASE + 0x100, mem_map::SRAM_RESET_SP);
+    // Start with I=1 (masked) in SVC mode.
+    assert!(cpu.cpsr.i());
+
+    // Assert INTC0 IRQ bit 5 and enable it via MMIO.
+    bus.intc0.set_irq(5, true);
+    assert_eq!(bus.read32(0x8000_0004), 1 << 5, "IRQ_RAW");
+    assert_eq!(bus.read32(0x8000_0000), 0, "IRQ_STS masked before enable");
+    bus.write32(0x8000_0008, 1 << 5); // IRQ_EN
+    assert_eq!(bus.read32(0x8000_0000), 1 << 5, "IRQ_STS asserted");
+    assert!(bus.irq_pending());
+
+    // While CPSR.I == 1, CPU must NOT take IRQ.
+    cpu.step(&mut bus);
+    assert_eq!(cpu.mode(), Mode::Supervisor);
+    assert_eq!(cpu.pc(), mem_map::PSRAM_BASE + 0x104);
+
+    // Unmask CPSR.I -> next step enters IRQ handler at 0x0000_0018.
+    cpu.set_cpsr(Cpsr(Mode::Supervisor.bits() | Cpsr::F_BIT));
+    let ret_pc = cpu.pc();
+    cpu.step(&mut bus);
+    assert_eq!(cpu.mode(), Mode::Irq);
+    assert!(cpu.cpsr.i());
+    assert_eq!(cpu.pc(), 0x0000_0018);
+    assert_eq!(cpu.lr(), ret_pc + 4);
+
+    // Clear the IRQ line inside the handler so we don't immediately re-enter on return.
+    bus.write32(0x8000_000C, 1 << 5); // IRQ_DIS
+    assert!(!bus.irq_pending());
+
+    // Execute handler body and SUBS PC, LR, #4 return.
+    cpu.step(&mut bus);
+    assert_eq!(cpu.reg(4), 0x42);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.mode(), Mode::Supervisor);
+    assert!(!cpu.cpsr.i());
+    assert_eq!(cpu.pc(), ret_pc);
+
+    // Verify high-vector IRQ entry (CP15 c1.V = 1 -> 0xFFFF_0018).
+    let cr = cpu.cp15.read(0, 1, 0, 0);
+    cpu.cp15.write(0, 1, 0, 0, cr | (1 << 13));
+    bus.write32(0x8000_0008, 1 << 5);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc(), 0xFFFF_0018);
+    assert_eq!(cpu.mode(), Mode::Irq);
+}
+
+#[test]
+fn sfc_status_and_zipdec_zero_srclen_windowed_mode() {
+    let mut bus = Sc6531eBus::new();
+    bus.print_unhandled = false;
+
+    // SFC (0x20A0_0000): STATUS_IDLE always set, +0x200 flash-size R/W, SOFT_REQ/INT_CLR toggle done.
+    assert_eq!(bus.read32(0x20A0_0010), 0x2);
+    bus.write32(0x20A0_0200, 4);
+    assert_eq!(bus.read32(0x20A0_0200), 4);
+    bus.write32(0x20A0_0004, 1); // SOFT_REQ
+    assert_eq!(bus.read32(0x20A0_0010), 0x3);
+    bus.write32(0x20A0_000C, 1); // INT_CLR
+    assert_eq!(bus.read32(0x20A0_0010), 0x2);
+
+    // ZIPDEC with SRC_LEN == 0 (read until stream end) + CTRL_WINDOWED + IRQ line 45 (INTC1 bit 13).
+    let src = vec![0x5Au8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    bus.load_bytes(mem_map::PSRAM_BASE, &src).unwrap();
+    bus.write32(0x20E0_000C, mem_map::PSRAM_BASE);
+    bus.write32(0x20E0_0014, 0); // SRC_LEN = 0 -> read until stream ends
+    bus.write32(0x20E0_001C, mem_map::PSRAM_BASE + 0x200); // BUF_ADDR
+    bus.write32(0x20E0_0020, 8); // BUF_LEN
+    bus.write32(0x20E0_0024, 4); // WINDOW_OFF
+    bus.write32(0x20E0_0010, mem_map::PSRAM_BASE + 0x300); // DST_ADDR
+    bus.write32(0x20E0_0018, 4); // DST_LEN
+    bus.write32(0x20E0_0008, 0x1F01); // enable bit 0 (done), clear raw
+    bus.write32(0x20E0_0000, 0x05); // CTRL_START | CTRL_WINDOWED
+
+    assert_eq!(bus.read32(0x20E0_0008) & (1 << 24), 1 << 24, "raw done bit");
+    assert_eq!(bus.read32(0x20E0_0008) & (1 << 16), 1 << 16, "masked done bit");
+    assert_eq!(bus.read32(0x20E0_0030), 4, "windowed slice length");
+    assert_eq!(bus.read32(0x20E0_0004) & 1, 0, "CTRL readback clears START");
+    assert_ne!(bus.intc1.irq_raw & (1 << 13), 0, "ZIPDEC asserts INTC1 bit 13 (IRQ 45)");
+
+    // Clearing via bits 12..8 drops INTC1 bit 13.
+    bus.write32(0x20E0_0008, 0x0101);
+    assert_eq!(bus.intc1.irq_raw & (1 << 13), 0);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn pmic_pwr_protect_cal_done_and_adc_handshake() {
+    let mut bus = Sc6531eBus::new();
+
+    // PWR_PROTECT (0x8200_1588) locked -> 0, unlocked with 0x6E7F -> 0x8000.
+    bus.write32(0x8200_0008, 0x0588);
+    assert_eq!(bus.read32(0x8200_000C), 0x0588_0000);
+    bus.write16(0x8200_1588, 0x6E7F);
+    bus.write32(0x8200_0008, 0x0588);
+    assert_eq!(bus.read32(0x8200_000C), 0x0588_8000);
+
+    // Real SC6531E SC1161 ID at 0x8200_1400 / 0x8200_1404 via indirect ADI read.
+    bus.write32(0x8200_0008, 0x0400);
+    assert_eq!(bus.read32(0x8200_000C), 0x0400_A000);
+    bus.write32(0x8200_0008, 0x0404);
+    assert_eq!(bus.read32(0x8200_000C), 0x0404_1161);
+
+    // Slow-clock CAL_START -> CAL_DONE, CAL_CLR clears.
+    bus.write16(0x8200_1084, 0x00FF);
+    bus.write16(0x8200_1080, 1);
+    bus.write32(0x8200_0008, 0x00A8);
+    assert_eq!(bus.read32(0x8200_000C) & 0xFFFF, 1);
+    bus.write16(0x8200_10A4, 1);
+    bus.write32(0x8200_0008, 0x00A8);
+    assert_eq!(bus.read32(0x8200_000C) & 0xFFFF, 0);
+
+    // ADC channel 2 (VBAT ~4000 mV under itel i2163 NV cal) + ADC_CTRL on/start -> ADC_DONE = 1.
+    bus.write16(0x8200_1304, 0x0062); // channel 2
+    bus.write16(0x8200_1300, 0x0003); // ON | START
+    bus.write32(0x8200_0008, 0x035C);
+    assert_eq!(bus.read32(0x8200_000C) & 0xFFFF, 1);
+    bus.write32(0x8200_0008, 0x034C);
+    assert_eq!(bus.read32(0x8200_000C) & 0x0FFF, 3338);
+    bus.write16(0x8200_1354, 1);
+    bus.write32(0x8200_0008, 0x035C);
+    assert_eq!(bus.read32(0x8200_000C) & 0xFFFF, 0);
+}
+
+#[test]
+fn gpio_banks_dmsk_and_bus_monitor_rw() {
+    let mut bus = Sc6531eBus::new();
+    bus.print_unhandled = false;
+
+    // GPIO bank 1 (0x8A00_0080): DMSK (+0x04), DIR (+0x08), DATA (+0x00).
+    bus.write32(0x8A00_0084, 0x0020); // DMSK bit 5
+    bus.write32(0x8A00_0088, 0x0020); // DIR output bit 5
+    bus.write32(0x8A00_0080, 0x00FF); // DATA masked by DMSK
+    assert_eq!(bus.read32(0x8A00_0084), 0x0020);
+    assert_eq!(bus.read32(0x8A00_0088), 0x0020);
+    assert_eq!(bus.read32(0x8A00_0080), 0x0020, "DATA must be masked by DMSK");
+
+    // Rising-edge interrupt on pin 16 (bank 1, bit 0): IEV=1, IE=1, IC clears.
+    bus.write32(0x8A00_0094, 0x0001); // IEV rising
+    bus.write32(0x8A00_0098, 0x0001); // IE
+    bus.gpio.set_input(16, true);
+    assert_eq!(bus.read32(0x8A00_009C) & 1, 1, "RIS");
+    assert_eq!(bus.read32(0x8A00_00A0) & 1, 1, "MIS");
+    assert!(bus.gpio.irq_pending());
+    bus.write32(0x8A00_00A4, 0x0001); // IC
+    assert_eq!(bus.read32(0x8A00_009C) & 1, 0);
+    assert!(!bus.gpio.irq_pending());
+
+    // Bus Monitor (0x2040_0000): R/W backing storage.
+    bus.write32(0x2040_0000, 0x1000_0001);
+    assert_eq!(bus.read32(0x2040_0000), 0x1000_0001);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn dsp_boot_ack_mailbox_and_intc0_irq21() {
+    let mut bus = Sc6531eBus::new();
+
+    // flash.bin boot-ack handshake at 0x3000_0FE0 / 0x3000_0FE4.
+    bus.write16(0x3000_0FE4, 0);
+    assert_eq!(bus.read16(0x3000_0FE4), 0);
+    bus.write16(0x3000_0FE0, 3);
+    assert_eq!(bus.read16(0x3000_0FE4), 1, "DSP boot-ack must set +0xFE4 = 1");
+
+    // Shared command mailbox: 0x3000_0002 always reports ACK_ALL (0x0007).
+    assert_eq!(bus.read16(0x3000_0002), 0x0007);
+    bus.write16(0x3000_0000, 0x0004); // CMD_START
+    assert_eq!(bus.read32(0x8B00_0140) & (1 << 2), 1 << 2, "INT_BOOTED");
+    assert_ne!(bus.intc0.irq_raw & (1 << 21), 0, "DSP asserts INTC0 bit 21");
+
+    // Clearing via 0x8B00_0160 drops status and IRQ 21.
+    bus.write32(0x8B00_0160, 1 << 2);
+    assert_eq!(bus.read32(0x8B00_0140), 0);
+    assert_eq!(bus.intc0.irq_raw & (1 << 21), 0);
+}
+
+#[test]
+fn pmic_eic_pbint_mask_trigger_clear_and_intc1_irq36() {
+    let mut bus = Sc6531eBus::new();
+
+    // Unmasked DMSK reads 0; arming bit 1 (PBINT) exposes cold-boot power key.
+    assert_eq!(bus.read16(0x8200_1200), 0);
+    bus.write16(0x8200_1204, 0x0002); // EIC_DMSK = PBINT
+    assert_eq!(bus.read16(0x8200_1200), 0x0002, "PBINT asserted on cold boot");
+
+    // Configure active-high trigger and enable on line 1 (PBINT) + ANA_INT_EIC (bit 5).
+    bus.write16(0x8200_1214, 0x0002); // EIC_IEV = active high
+    bus.write16(0x8200_1218, 0x0002); // EIC_IE = PBINT
+    bus.write16(0x8200_1028, 1 << 5); // ANA_INT_EN = ANA_INT_EIC
+    bus.write16(0x8200_1228, 0x0002); // EIC_TRIG = PBINT
+    assert_eq!(bus.read16(0x8200_121C), 0x0002, "EIC_RIS latched");
+    assert_eq!(bus.read16(0x8200_1220), 0x0002, "EIC_MIS active");
+    assert_eq!(bus.read16(0x8200_1020), 1 << 5, "ANA_INT_STS bit 5 set");
+    assert_ne!(bus.intc1.irq_raw & (1 << 4), 0, "PMIC asserts INTC1 bit 4 (IRQ 36)");
+
+    // Clear via EIC_IC drops RIS/MIS/ANA_INT_STS and INTC1 bit 4.
+    bus.write16(0x8200_1224, 0x0002); // EIC_IC = clear PBINT
+    assert_eq!(bus.read16(0x8200_121C), 0);
+    assert_eq!(bus.read16(0x8200_1220), 0);
+    assert_eq!(bus.read16(0x8200_1020), 0);
+    assert_eq!(bus.intc1.irq_raw & (1 << 4), 0);
+
+    // Block reset (0x8200_1414 bit 3) clears EIC config registers.
+    bus.write16(0x8200_1414, 1 << 3);
+    assert_eq!(bus.read16(0x8200_1204), 0);
+    assert_eq!(bus.read16(0x8200_1200), 0);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn sfc_executes_jedec_id_status_and_nor_read() {
+    let mut bus = Sc6531eBus::new();
+    let mut flash = vec![0u8; 0x100];
+    flash[0x20..0x24].copy_from_slice(b"DRPS");
+    bus.load_flash(&flash);
+
+    // JEDEC ID (0x9F): phase 0 writes 1 byte (0x9F), phase 1 reads 3 bytes MSB-aligned.
+    bus.write32(0x20A0_0008, 1); // TBUF_CLR
+    bus.write32(0x20A0_0040, 0x9F); // CMD[0]
+    // TYPE_INFO[0]: phase 0 = valid(1) | len=1(0<<3) | write(0<<5) = 0x01
+    //               phase 1 = valid(1) | len=3(2<<3) | read(1<<5)  = 0x31
+    bus.write32(0x20A0_0070, 0x0000_3101);
+    bus.write32(0x20A0_0004, 1); // SOFT_REQ
+    assert_eq!(bus.read32(0x20A0_0010), 0x03, "STATUS idle | done");
+    assert_eq!(bus.read32(0x20A0_0044), 0xEF40_1600, "JEDEC ID MSB-aligned");
+    bus.write32(0x20A0_000C, 1); // INT_CLR
+    assert_eq!(bus.read32(0x20A0_0010), 0x02, "STATUS idle only");
+
+    // Chip 1 is unpopulated and returns 0.
+    bus.write32(0x20A0_0020, 1);
+    bus.write32(0x20A0_0040, 0x9F);
+    bus.write32(0x20A0_0044, 0);
+    bus.write32(0x20A0_0070, 0x0000_3101);
+    bus.write32(0x20A0_0004, 1);
+    assert_eq!(bus.read32(0x20A0_0044), 0);
+    bus.write32(0x20A0_0020, 0);
+
+    // NOR Read (0x03) at address 0x000020 returns "DRPS" MSB-aligned.
+    bus.write32(0x20A0_0008, 1); // TBUF_CLR
+    bus.write32(0x20A0_0040, 0x0300_0020); // 4-byte MSB-first write
+    // phase 0: valid(1) | len=4(3<<3) | write(0<<5) | msb_first(1<<7) = 0x99
+    // phase 1: valid(1) | len=4(3<<3) | read(1<<5) = 0x39
+    bus.write32(0x20A0_0070, 0x0000_3999);
+    bus.write32(0x20A0_0004, 1);
+    assert_eq!(bus.read32(0x20A0_0044), 0x4452_5053, "NOR read MSB-aligned");
+
+    // WREN (0x06) sets WEL bit (bit 1) in SR1 (0x05).
+    bus.write32(0x20A0_0008, 1);
+    bus.write32(0x20A0_0040, 0x06);
+    bus.write32(0x20A0_0070, 0x01);
+    bus.write32(0x20A0_0004, 1);
+    bus.write32(0x20A0_0008, 1);
+    bus.write32(0x20A0_0040, 0x05);
+    bus.write32(0x20A0_0070, 0x0000_2101); // 1-byte read
+    bus.write32(0x20A0_0004, 1);
+    assert_eq!(bus.read32(0x20A0_0044), 0x0200_0000, "WEL bit set in SR1");
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn sfc_page_program_and_sector_erase() {
+    let mut bus = Sc6531eBus::new();
+    let flash = vec![0xFFu8; 0x2000];
+    bus.load_flash(&flash);
+
+    let wren = |b: &mut Sc6531eBus| {
+        b.write32(0x20A0_0008, 1);
+        b.write32(0x20A0_0040, 0x06);
+        b.write32(0x20A0_0070, 0x01);
+        b.write32(0x20A0_0004, 1);
+    };
+
+    // Program 0x12345678 at 0x001020 via WREN + 0x02.
+    wren(&mut bus);
+    bus.write32(0x20A0_0008, 1);
+    bus.write32(0x20A0_0040, 0x0200_1020); // 4-byte MSB-first write (cmd + 24-bit addr)
+    bus.write32(0x20A0_0044, 0x1234_5678); // 4-byte MSB-first data
+    bus.write32(0x20A0_0070, 0x0000_9999);
+    bus.write32(0x20A0_0004, 1);
+    assert_eq!(bus.read8(0x001020), 0x12);
+    assert_eq!(bus.read8(0x001021), 0x34);
+    assert_eq!(bus.read8(0x001022), 0x56);
+    assert_eq!(bus.read8(0x001023), 0x78);
+
+    // Without WREN, subsequent program is ignored (WEL auto-cleared).
+    bus.write32(0x20A0_0008, 1);
+    bus.write32(0x20A0_0040, 0x0200_1020);
+    bus.write32(0x20A0_0044, 0x0000_0000);
+    bus.write32(0x20A0_0070, 0x0000_9999);
+    bus.write32(0x20A0_0004, 1);
+    assert_eq!(bus.read8(0x001020), 0x12, "WEL must auto-clear after program");
+
+    // Re-program with WREN uses AND semantics (1->0 only).
+    wren(&mut bus);
+    bus.write32(0x20A0_0008, 1);
+    bus.write32(0x20A0_0040, 0x0200_1020);
+    bus.write32(0x20A0_0044, 0xF0FF_0F00);
+    bus.write32(0x20A0_0070, 0x0000_9999);
+    bus.write32(0x20A0_0004, 1);
+    assert_eq!(bus.read8(0x001020), 0x12 & 0xF0);
+    assert_eq!(bus.read8(0x001021), 0x34 & 0xFF);
+    assert_eq!(bus.read8(0x001022), 0x56 & 0x0F);
+    assert_eq!(bus.read8(0x001023), 0x00);
+
+    // Sector erase (0x20) restores 4 KiB sector 0x001000..0x002000 to 0xFF.
+    wren(&mut bus);
+    bus.write32(0x20A0_0008, 1);
+    bus.write32(0x20A0_0040, 0x2000_1020);
+    bus.write32(0x20A0_0070, 0x99);
+    bus.write32(0x20A0_0004, 1);
+    assert_eq!(bus.read32(0x001020), 0xFFFF_FFFF);
+
+    // Direct CPU XIP writes to NOR remain ignored.
+    bus.write8(0x001020, 0x00);
+    assert_eq!(bus.read8(0x001020), 0xFF);
+}
+
+#[test]
+fn digital_eic_headset_default_high_and_intc0_irq11() {
+    let mut bus = Sc6531eBus::new();
+
+    // Unmasked DMSK reads 0; masking line 1 exposes active-low headset default high (unplugged).
+    assert_eq!(bus.read32(0x8A00_1000), 0);
+    bus.write32(0x8A00_1004, 1 << 1); // DMSK = headset line 1
+    assert_eq!(bus.read32(0x8A00_1000), 1 << 1, "headset line defaults high");
+
+    // Time debounce register round-trips.
+    bus.write32(0x8A00_1044, 0xC8);
+    assert_eq!(bus.read32(0x8A00_1044), 0xC8);
+
+    // Active-high trigger on line 1 asserts RIS/MIS and INTC0 bit 11.
+    bus.write32(0x8A00_1014, 1 << 1); // IEV = active high
+    bus.write32(0x8A00_1018, 1 << 1); // IE = line 1
+    bus.write32(0x8A00_1028, 1 << 1); // TRIG = line 1
+    assert_eq!(bus.read32(0x8A00_101C), 1 << 1);
+    assert_eq!(bus.read32(0x8A00_1020), 1 << 1);
+    assert_ne!(bus.intc0.irq_raw & (1 << 11), 0, "Digital EIC asserts INTC0 bit 11");
+
+    // Clear via IC drops RIS/MIS and INTC0 bit 11.
+    bus.write32(0x8A00_1024, 1 << 1);
+    assert_eq!(bus.read32(0x8A00_101C), 0);
+    assert_eq!(bus.read32(0x8A00_1020), 0);
+    assert_eq!(bus.intc0.irq_raw & (1 << 11), 0);
+
+    // Plugging headset pulls line 1 low.
+    bus.eic.set_headset_plugged(true);
+    assert_eq!(bus.read32(0x8A00_1000), 0);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn ahb_dma_regs_rw() {
+    let mut bus = Sc6531eBus::new();
+    bus.write32(0x2010_2050, 0x0000_0001);
+    bus.write32(0x2010_2054, 0x0000_0002);
+    assert_eq!(bus.read32(0x2010_2050), 0x0000_0001);
+    assert_eq!(bus.read32(0x2010_2054), 0x0000_0002);
     assert_eq!(bus.unhandled_count(), 0);
 }

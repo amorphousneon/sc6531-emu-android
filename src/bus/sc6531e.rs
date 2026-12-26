@@ -1,13 +1,17 @@
 //! SC6531E (itel i2163) system bus with Stage-1 peripherals and deduplicated MMIO tracing.
 
 use crate::bus::{Bus, mem_map};
+use crate::periph::adi::PMIC_INTC1_BIT;
 use crate::periph::display::LcdcRefresh;
 use crate::periph::sdio::SdioAction;
+use crate::periph::dsp::DSP_IRQ_LINE;
+use crate::periph::eic::DIGITAL_EIC_INTC0_BIT;
+use crate::periph::zip::ZIPDEC_INTC1_BIT;
 use crate::periph::{
-    Adi, AhbClks, AonApb, AonTimer, CgaClks, Display, Keypad, PanelLayout, Pinmux, Sdio, Smc,
-    UsbUdc, ZipAction, ZipDec, sprd_lzma_decompress,
+    Adi, AhbClks, AonApb, AonTimer, CgaClks, DigitalEic, Display, Dsp, Gpio, Intc, Keypad,
+    PanelLayout, Pinmux, Sdio, Sfc, Smc, UsbUdc, ZipAction, ZipDec, sprd_lzma_decompress,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub struct Sc6531eBus {
     pub nor: Vec<u8>,
@@ -20,12 +24,20 @@ pub struct Sc6531eBus {
     pub timer: AonTimer,
     pub adi: Adi,
     pub display: Display,
+    pub dsp: Dsp,
+    pub eic: DigitalEic,
+    pub gpio: Gpio,
+    pub intc0: Intc,
+    pub intc1: Intc,
     pub keypad: Keypad,
     pub pinmux: Pinmux,
     pub sdio: Sdio,
+    pub sfc: Sfc,
     pub smc: Smc,
     pub usb: UsbUdc,
     pub zip: ZipDec,
+    bus_mon: HashMap<u32, u32>,
+    dma_regs: HashMap<u32, u32>,
 
     /// Current instruction PC (set before each `Cpu::step`) for MMIO trace logs.
     pub current_pc: u32,
@@ -53,12 +65,20 @@ impl Sc6531eBus {
             timer: AonTimer::new(),
             adi: Adi::new(),
             display: Display::new(),
+            dsp: Dsp::new(),
+            eic: DigitalEic::new(),
+            gpio: Gpio::new(),
+            intc0: Intc::new(),
+            intc1: Intc::new(),
             keypad: Keypad::new(),
             pinmux: Pinmux::new(),
             sdio: Sdio::new(),
+            sfc: Sfc::new(),
             smc: Smc::new(),
             usb: UsbUdc::new(),
             zip: ZipDec::new(),
+            bus_mon: HashMap::new(),
+            dma_regs: HashMap::new(),
             current_pc: 0,
             print_unhandled: true,
             unhandled_seen: HashSet::new(),
@@ -134,18 +154,28 @@ impl Sc6531eBus {
     fn mmio_read32(&mut self, addr: u32) -> u32 {
         match addr {
             0x2000_0000..=0x2000_0FFF => self.smc.read32(addr - mem_map::SMC_BASE),
+            0x2010_0000..=0x2010_FFFF => *self.dma_regs.get(&(addr - 0x2010_0000)).unwrap_or(&0),
+            0x2040_0000..=0x2040_0FFF => {
+                *self.bus_mon.get(&(addr - mem_map::BUS_MON_BASE)).unwrap_or(&0)
+            }
             0x2050_0000..=0x2050_FFFF => self.ahb_clks.read32(addr - mem_map::AHB_CLK_BASE),
             0x2070_0000..=0x2070_0FFF => self.sdio.read32(addr - mem_map::SDIO0_BASE),
             0x2080_0000..=0x2080_FFFF => self.display.lcm.read32(addr - mem_map::SPI1_LCM_BASE),
+            0x20A0_0000..=0x20A0_0FFF => self.sfc.read32(addr - mem_map::SFC_BASE),
             0x20D0_0000..=0x20D0_FFFF => self.display.lcdc.read32(addr - mem_map::LCDC_BASE),
             0x20E0_0000..=0x20E0_0FFF => self.zip.read32(addr - mem_map::ZIPDEC_BASE),
+            0x3000_0000..=0x3000_FFFF => self.dsp.read32((addr - mem_map::DSP_SHM_BASE) as usize),
             0x6000_0000..=0x60FF_FFFF => self.display.window_read16(addr) as u32,
             0x6900_0000..=0x6900_0FFF => self.display.spi1_read32(addr - mem_map::SPI1_BASE),
-            0x8000_0000..=0x8000_1FFF => 0, // INTC0/INTC1: no pending IRQs in Stage 1
+            0x8000_0000..=0x8000_0FFF => self.intc0.read32(addr - mem_map::INTC0_BASE),
+            0x8000_1000..=0x8000_1FFF => self.intc1.read32(addr - mem_map::INTC1_BASE),
             0x8100_0000..=0x8100_FFFF => self.timer.read32(addr - mem_map::AON_TIMER_BASE),
             0x8200_0000..=0x8200_23FF => self.adi.read32(addr - mem_map::ADI_BASE),
             0x8300_0000..=0x8300_00FF => 0, // UART0: TX FIFO empty / RX empty
             0x8700_0000..=0x8700_FFFF => self.keypad.read32(addr - mem_map::KEYPAD_BASE),
+            0x8A00_0000..=0x8A00_0FFF => self.gpio.read32(addr - mem_map::GPIO_BASE),
+            0x8A00_1000..=0x8A00_10FF => self.eic.read32(addr - 0x8A00_1000),
+            0x8B00_0140 => self.dsp.read_int_sts(),
             0x8B00_0000..=0x8B00_FFFF => self.aon_apb.read32(addr - mem_map::AON_APB_BASE),
             0x8C00_0000..=0x8C00_0FFF => self.pinmux.read32(addr - mem_map::PINMUX_BASE),
             0x8D20_0000..=0x8D20_FFFF => self.cga_clks.read32(addr - mem_map::CLK_GEN_BASE),
@@ -160,6 +190,12 @@ impl Sc6531eBus {
     fn mmio_write32(&mut self, addr: u32, val: u32) {
         match addr {
             0x2000_0000..=0x2000_0FFF => self.smc.write32(addr - mem_map::SMC_BASE, val),
+            0x2010_0000..=0x2010_FFFF => {
+                self.dma_regs.insert(addr - 0x2010_0000, val);
+            }
+            0x2040_0000..=0x2040_0FFF => {
+                self.bus_mon.insert(addr - mem_map::BUS_MON_BASE, val);
+            }
             0x2050_0000..=0x2050_FFFF => self.ahb_clks.write32(addr - mem_map::AHB_CLK_BASE, val),
             0x2070_0000..=0x2070_0FFF => {
                 let action = self.sdio.write32(addr - mem_map::SDIO0_BASE, val);
@@ -167,6 +203,10 @@ impl Sc6531eBus {
             }
             0x2080_0000..=0x2080_FFFF => {
                 self.display.lcm.write32(addr - mem_map::SPI1_LCM_BASE, val);
+            }
+            0x20A0_0000..=0x20A0_0FFF => {
+                self.sfc
+                    .write32_with_nor(addr - mem_map::SFC_BASE, val, &mut self.nor);
             }
             0x20D0_0000..=0x20D0_FFFF => {
                 if let Some(refresh) = self.display.lcdc.write32(addr - mem_map::LCDC_BASE, val) {
@@ -177,12 +217,21 @@ impl Sc6531eBus {
                 if let Some(action) = self.zip.write32(addr - mem_map::ZIPDEC_BASE, val) {
                     self.handle_zip_action(action);
                 }
+                self.intc1.set_irq(ZIPDEC_INTC1_BIT, self.zip.irq_asserted());
+            }
+            0x3000_0000..=0x3000_FFFF => {
+                self.dsp.write32((addr - mem_map::DSP_SHM_BASE) as usize, val);
+                self.intc0.set_irq(DSP_IRQ_LINE, self.dsp.irq_asserted());
             }
             0x6000_0000..=0x60FF_FFFF => self.display.window_write16(addr, val as u16),
             0x6900_0000..=0x6900_0FFF => self.display.spi1_write32(addr - mem_map::SPI1_BASE, val),
-            0x8000_0000..=0x8000_1FFF => {} // INTC0/INTC1 stub (Stage 2)
+            0x8000_0000..=0x8000_0FFF => self.intc0.write32(addr - mem_map::INTC0_BASE, val),
+            0x8000_1000..=0x8000_1FFF => self.intc1.write32(addr - mem_map::INTC1_BASE, val),
             0x8100_0000..=0x8100_FFFF => self.timer.write32(addr - mem_map::AON_TIMER_BASE, val),
-            0x8200_0000..=0x8200_23FF => self.adi.write32(addr - mem_map::ADI_BASE, val),
+            0x8200_0000..=0x8200_23FF => {
+                self.adi.write32(addr - mem_map::ADI_BASE, val);
+                self.intc1.set_irq(PMIC_INTC1_BIT, self.adi.irq_asserted());
+            }
             0x8300_0000 => {
                 // UART0 TX byte -> stderr console output.
                 let ch = (val & 0xFF) as u8;
@@ -190,6 +239,16 @@ impl Sc6531eBus {
             }
             0x8300_0004..=0x8300_00FF => {} // UART0 config/status stub
             0x8700_0000..=0x8700_FFFF => self.keypad.write32(addr - mem_map::KEYPAD_BASE, val),
+            0x8A00_0000..=0x8A00_0FFF => self.gpio.write32(addr - mem_map::GPIO_BASE, val),
+            0x8A00_1000..=0x8A00_10FF => {
+                self.eic.write32(addr - 0x8A00_1000, val);
+                self.intc0
+                    .set_irq(DIGITAL_EIC_INTC0_BIT, self.eic.irq_asserted());
+            }
+            0x8B00_0160 => {
+                self.dsp.write_int_clr(val);
+                self.intc0.set_irq(DSP_IRQ_LINE, self.dsp.irq_asserted());
+            }
             0x8B00_0000..=0x8B00_FFFF => self.aon_apb.write32(addr - mem_map::AON_APB_BASE, val),
             0x8C00_0000..=0x8C00_0FFF => self.pinmux.write32(addr - mem_map::PINMUX_BASE, val),
             0x8D20_0000..=0x8D20_FFFF => self.cga_clks.write32(addr - mem_map::CLK_GEN_BASE, val),
@@ -198,19 +257,48 @@ impl Sc6531eBus {
         }
     }
 
-    fn handle_zip_action(&mut self, action: ZipAction) {
-        let mut src = vec![0u8; action.src_len];
+    fn read_ram_span(&self, addr: u32, max_len: usize) -> Vec<u8> {
+        let len = if max_len == 0 {
+            if let Some(off) = nor_offset(addr) {
+                self.nor.len().saturating_sub(off)
+            } else if let Some(off) = psram_offset(addr) {
+                self.psram.len().saturating_sub(off)
+            } else if let Some(off) = sram_offset(addr) {
+                self.sram.len().saturating_sub(off)
+            } else {
+                0
+            }
+        } else {
+            max_len
+        };
+        let mut src = vec![0u8; len];
         for (i, slot) in src.iter_mut().enumerate() {
-            *slot = self
-                .read_ram8(action.src_addr.wrapping_add(i as u32))
-                .unwrap_or(0);
+            *slot = self.read_ram8(addr.wrapping_add(i as u32)).unwrap_or(0);
         }
-        let decompressed = sprd_lzma_decompress(&src, action.dst_len);
-        for (i, &b) in decompressed.iter().enumerate() {
+        src
+    }
+
+    fn handle_zip_action(&mut self, action: ZipAction) {
+        let src = self.read_ram_span(action.src_addr, action.src_len);
+        let (out, ok) = if action.windowed {
+            let full = sprd_lzma_decompress(&src, action.buf_len);
+            for (i, &b) in full.iter().enumerate() {
+                self.write_ram8(action.buf_addr.wrapping_add(i as u32), b);
+            }
+            let start = action.window_off.min(full.len());
+            let end = start.saturating_add(action.dst_len).min(full.len());
+            let slice = full[start..end].to_vec();
+            let ok = full.len() == action.buf_len;
+            (slice, ok)
+        } else {
+            let dec = sprd_lzma_decompress(&src, action.dst_len);
+            let ok = dec.len() == action.dst_len;
+            (dec, ok)
+        };
+        for (i, &b) in out.iter().enumerate() {
             self.write_ram8(action.dst_addr.wrapping_add(i as u32), b);
         }
-        let ok = decompressed.len() == action.dst_len;
-        self.zip.finish(decompressed.len(), ok);
+        self.zip.finish(out.len(), ok);
     }
 
     fn handle_sdio_action(&mut self, action: SdioAction) {
@@ -351,6 +439,9 @@ impl Bus for Sc6531eBus {
             let hi = self.read_ram8(addr.wrapping_add(1)).unwrap_or(0);
             return u16::from_le_bytes([lo, hi]);
         }
+        if (0x3000_0000..=0x3000_FFFF).contains(&addr) {
+            return self.dsp.read16((addr - mem_map::DSP_SHM_BASE) as usize);
+        }
         if (0x8200_1400..=0x8200_23FF).contains(&addr) {
             return self.adi.read16(addr - mem_map::ADI_BASE);
         }
@@ -410,12 +501,18 @@ impl Bus for Sc6531eBus {
             self.write_ram8(addr.wrapping_add(1), hi);
             return;
         }
+        if (0x3000_0000..=0x3000_FFFF).contains(&addr) {
+            self.dsp.write16((addr - mem_map::DSP_SHM_BASE) as usize, val);
+            self.intc0.set_irq(DSP_IRQ_LINE, self.dsp.irq_asserted());
+            return;
+        }
         if (0x6000_0000..=0x60FF_FFFF).contains(&addr) {
             self.display.window_write16(addr, val);
             return;
         }
         if (0x8200_1400..=0x8200_23FF).contains(&addr) {
             self.adi.write16(addr - mem_map::ADI_BASE, val);
+            self.intc1.set_irq(PMIC_INTC1_BIT, self.adi.irq_asserted());
             return;
         }
         let shift = (addr & 2) * 8;
@@ -441,6 +538,16 @@ impl Bus for Sc6531eBus {
             return;
         }
         self.mmio_write32(addr, val);
+    }
+
+    #[inline]
+    fn irq_pending(&self) -> bool {
+        self.intc0.irq_pending() || self.intc1.irq_pending()
+    }
+
+    #[inline]
+    fn fiq_pending(&self) -> bool {
+        self.intc0.fiq_pending() || self.intc1.fiq_pending()
     }
 }
 

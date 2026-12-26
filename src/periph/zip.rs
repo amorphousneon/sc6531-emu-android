@@ -22,29 +22,47 @@ pub const REG_SRC_ADDR: u32 = 0x0C;
 pub const REG_DST_ADDR: u32 = 0x10;
 pub const REG_SRC_LEN: u32 = 0x14;
 pub const REG_DST_LEN: u32 = 0x18;
+pub const REG_BUF_ADDR: u32 = 0x1C;
+pub const REG_BUF_LEN: u32 = 0x20;
+pub const REG_WINDOW_OFF: u32 = 0x24;
 pub const REG_DEC_LEN: u32 = 0x30;
+
+pub const CTRL_START: u32 = 1 << 0;
+pub const CTRL_WINDOWED: u32 = 1 << 2;
 
 pub const INT_DONE: u32 = 1 << 24;
 pub const INT_ERR_MASK: u32 = 0x1E00_0000;
+/// `ZIPDEC` interrupt line on SC6531E (`INTC1` bit `45 - 32 = 13`).
+pub const ZIPDEC_INTC1_BIT: u32 = 13;
 
 /// DMA decompression request emitted on write of bit 0 to `REG_START`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ZipAction {
     pub src_addr: u32,
     pub dst_addr: u32,
+    /// `0` means "read until the LZMA stream ends".
     pub src_len: usize,
     pub dst_len: usize,
+    pub windowed: bool,
+    pub buf_addr: u32,
+    pub buf_len: usize,
+    pub window_off: usize,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ZipDec {
     pub ctrl: u32,
+    pub int_en: u32,
     pub int_sts: u32,
     pub src_addr: u32,
     pub dst_addr: u32,
     pub src_len: u32,
     pub dst_len: u32,
+    pub buf_addr: u32,
+    pub buf_len: u32,
+    pub window_off: u32,
     pub dec_len: u32,
+    pub decode_count: u32,
 }
 
 impl ZipDec {
@@ -52,14 +70,25 @@ impl ZipDec {
         Self::default()
     }
 
+    #[inline]
+    pub const fn irq_asserted(&self) -> bool {
+        (((self.int_sts >> 24) & 0x1F) & (self.int_en & 0x1F)) != 0
+    }
+
     pub fn read32(&self, offset: u32) -> u32 {
         match offset {
-            REG_CTRL => self.ctrl,
-            REG_INT_STS => self.int_sts,
+            REG_START | REG_CTRL => self.ctrl & !CTRL_START,
+            REG_INT_STS => {
+                let masked = ((self.int_sts >> 24) & 0x1F) & (self.int_en & 0x1F);
+                (self.int_en & 0x1F) | (masked << 16) | (self.int_sts & 0x1F00_0000)
+            }
             REG_SRC_ADDR => self.src_addr,
             REG_DST_ADDR => self.dst_addr,
             REG_SRC_LEN => self.src_len,
             REG_DST_LEN => self.dst_len,
+            REG_BUF_ADDR => self.buf_addr,
+            REG_BUF_LEN => self.buf_len,
+            REG_WINDOW_OFF => self.window_off,
             REG_DEC_LEN => self.dec_len,
             _ => 0,
         }
@@ -68,12 +97,17 @@ impl ZipDec {
     pub fn write32(&mut self, offset: u32, val: u32) -> Option<ZipAction> {
         match offset {
             REG_START => {
-                if (val & 1) != 0 {
+                self.ctrl = val & !CTRL_START;
+                if (val & CTRL_START) != 0 {
                     return Some(ZipAction {
                         src_addr: self.src_addr,
                         dst_addr: self.dst_addr,
                         src_len: self.src_len as usize,
                         dst_len: self.dst_len as usize,
+                        windowed: (val & CTRL_WINDOWED) != 0,
+                        buf_addr: self.buf_addr,
+                        buf_len: self.buf_len as usize,
+                        window_off: self.window_off as usize,
                     });
                 }
                 None
@@ -83,9 +117,10 @@ impl ZipDec {
                 None
             }
             REG_INT_STS => {
-                // Writing bits 12..8 (`0x1F00`) clears status bits 28..24.
+                // Bits 4..0 enable; writing bits 12..8 (`0x1F00`) clears raw status bits 28..24.
                 let clr = (val & 0x1F00) << 16;
                 self.int_sts &= !clr;
+                self.int_en = val & 0x1F;
                 None
             }
             REG_SRC_ADDR => {
@@ -104,6 +139,18 @@ impl ZipDec {
                 self.dst_len = val;
                 None
             }
+            REG_BUF_ADDR => {
+                self.buf_addr = val;
+                None
+            }
+            REG_BUF_LEN => {
+                self.buf_len = val;
+                None
+            }
+            REG_WINDOW_OFF => {
+                self.window_off = val;
+                None
+            }
             _ => None,
         }
     }
@@ -111,6 +158,7 @@ impl ZipDec {
     /// Record completion after `Sc6531eBus` runs `sprd_lzma_decompress`.
     pub fn finish(&mut self, written: usize, ok: bool) {
         self.dec_len = written as u32;
+        self.decode_count = self.decode_count.wrapping_add(1);
         if ok {
             self.int_sts = (self.int_sts & !INT_ERR_MASK) | INT_DONE;
         } else {

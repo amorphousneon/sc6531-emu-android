@@ -283,3 +283,119 @@ fn cp15_dcache_clean_loop_sets_z_without_overwriting_pc() {
     cpu.step(&mut bus);
     assert_eq!(cpu.pc(), 0x1400_522C, "BNE must exit loop when Z = 1");
 }
+
+#[test]
+fn cp15_mmu_section_and_small_page_translation() {
+    use sc6531e_emu::bus::AccessType;
+    use sc6531e_emu::cpu::Cpu;
+
+    let mut cpu = Cpu::new();
+    let mut bus = MemBus::default();
+
+    // L1 translation table base at 0x0001_0000 (16 KiB aligned).
+    let l1_base = 0x0001_0000u32;
+    // L2 coarse page table base at 0x0001_4000 (1 KiB aligned).
+    let l2_base = 0x0001_4000u32;
+
+    // Section 0 (0x0000_0000..0x000F_FFFF): identity mapped, domain 0, AP=3 (RW all).
+    bus.write32(l1_base, 0x0000_0000 | (3 << 10) | 0b10);
+    // Section 0x200 (VA 0x2000_0000..0x200F_FFFF): maps to PA 0x0020_0000 (1 MiB aligned), domain 0, AP=3.
+    bus.write32(l1_base + (0x200 * 4), 0x0020_0000 | (3 << 10) | 0b10);
+    // Section 0x300 (VA 0x3000_0000): coarse page table pointer -> l2_base, domain 0.
+    bus.write32(l1_base + (0x300 * 4), l2_base | 0b01);
+    // Small page entry 1 (VA 0x3000_1000): maps to PA 0x0003_5000, all 4 subpage APs = 3.
+    bus.write32(l2_base + (1 * 4), 0x0003_5000 | (0xFF << 4) | 0b10);
+
+    // Enable domain 0 as Client (0b01), set TTBR, flush TLB, enable MMU + high vectors (V=1).
+    cpu.cp15.write(0, 2, 0, 0, l1_base);
+    cpu.cp15.write(0, 3, 0, 0, 0b01);
+    cpu.cp15.write(0, 8, 7, 0, 0);
+    let cr = cpu.cp15.read(0, 1, 0, 0);
+    cpu.cp15.write(0, 1, 0, 0, cr | 1 | (1 << 13));
+    assert!(cpu.cp15.mmu_enabled());
+    assert!(cpu.cp15.high_vectors());
+    assert_eq!(cpu.vector_base(), 0xFFFF_0000);
+
+    // Direct translation checks.
+    assert_eq!(
+        cpu.cp15
+            .translate_va(&mut bus, 0x2000_1234, AccessType::Read, true),
+        Ok(0x0020_1234)
+    );
+    assert_eq!(
+        cpu.cp15
+            .translate_va(&mut bus, 0x3000_1456, AccessType::Write, false),
+        Ok(0x0003_5456)
+    );
+
+    // Execute an ARM LDR through MmuBus from VA 0x2000_0008 -> PA 0x0020_0008.
+    bus.write32(0x0020_0008, 0xDEAD_BEEF);
+    bus.write32(0x0003_500C, 0xCAFE_BABE);
+    cpu.reset(0x0000_1000, 0x0000_8000);
+    cpu.cp15.write(0, 2, 0, 0, l1_base);
+    cpu.cp15.write(0, 3, 0, 0, 0b01);
+    cpu.cp15.write(0, 1, 0, 0, cr | 1 | (1 << 13));
+    cpu.set_reg(0, 0x2000_0008);
+    cpu.set_reg(1, 0x3000_100C);
+    bus.put_arm(0x0000_1000, 0xE590_2000); // LDR r2, [r0]
+    bus.put_arm(0x0000_1004, 0xE591_3000); // LDR r3, [r1]
+    bus.put_arm(0x0000_1008, 0xE594_5000); // LDR r5, [r4] (r4 = 0x5000_0000 unmapped)
+    cpu.set_reg(4, 0x5000_0000);
+
+    cpu.step(&mut bus);
+    assert_eq!(cpu.reg(2), 0xDEAD_BEEF);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.reg(3), 0xCAFE_BABE);
+
+    // Update the L2 entry and verify TLB flush picks up the new mapping.
+    bus.write32(l2_base + (1 * 4), 0x0003_6000 | (0xFF << 4) | 0b10);
+    assert_eq!(
+        cpu.cp15
+            .translate_va(&mut bus, 0x3000_1000, AccessType::Read, true),
+        Ok(0x0003_5000),
+        "cached TLB entry should stay until flushed"
+    );
+    cpu.cp15.write(0, 8, 7, 0, 0); // invalidate TLB
+    assert_eq!(
+        cpu.cp15
+            .translate_va(&mut bus, 0x3000_1000, AccessType::Read, true),
+        Ok(0x0003_6000),
+        "TLB flush must reload updated L2 descriptor"
+    );
+
+    // Unmapped section access raises DataAbort to high vector 0xFFFF_0010 and sets DFSR/FAR.
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc(), 0xFFFF_0010);
+    assert_eq!(cpu.cp15.far, 0x5000_0000);
+    assert_eq!(cpu.cp15.dfsr & 0xF, 0b0101, "section translation fault");
+}
+
+#[test]
+fn data_abort_restores_ldmia_base_register() {
+    let mut cpu = Cpu::new();
+    let mut bus = MemBus::default();
+
+    let l1_base = 0x0001_0000u32;
+    // Identity-map section 0 (0x0000_0000..0x000F_FFFF), domain 0, AP=3.
+    bus.write32(l1_base, 0x0000_0000 | (3 << 10) | 0b10);
+    // Leave VA 0x0850_0000 unmapped so LDMIA r1!, {r3-r6} triggers DataAbort.
+    cpu.cp15.write(0, 2, 0, 0, l1_base);
+    cpu.cp15.write(0, 3, 0, 0, 0b01); // domain 0 Client
+    cpu.cp15.write(0, 8, 7, 0, 0); // flush TLB
+    cpu.cp15.write(0, 1, 0, 0, 1); // enable MMU (low vectors)
+
+    cpu.set_reg(1, 0x0850_0000);
+    cpu.set_reg(3, 0x1111_1111);
+    bus.put_arm(0x0000_1000, 0xE8B1_0078); // LDMIA r1!, {r3-r6}
+    cpu.set_reg(15, 0x0000_1000);
+
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc(), 0x0000_0010, "must take DataAbort vector");
+    assert_eq!(cpu.cp15.far, 0x0850_0000);
+    assert_eq!(
+        cpu.reg(1),
+        0x0850_0000,
+        "ARM926EJ-S Base Restored Abort Model must preserve r1 on LDMIA fault"
+    );
+    assert_eq!(cpu.reg(3), 0x1111_1111, "destination register must remain unchanged on fault");
+}

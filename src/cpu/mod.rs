@@ -10,7 +10,7 @@ pub use barrel::{ShiftResult, ShiftType, decode_imm12, shift_imm, shift_reg};
 pub use cp15::Cp15;
 pub use cpsr::{Condition, Cpsr, Mode};
 
-use crate::bus::Bus;
+use crate::bus::{AccessType, Bus, TranslationFault};
 
 /// Default SC6531E internal SRAM SVC stack pointer on reset.
 pub const DEFAULT_SVC_SP: u32 = 0x4000_2000;
@@ -69,6 +69,66 @@ impl Default for Cpu {
     }
 }
 
+/// Ephemeral `Bus` wrapper active only when `CP15 c1.M == 1`.
+///
+/// Translates data accesses via `cp15` while reading page tables directly from `inner`.
+struct MmuBus<'a, B: Bus> {
+    inner: &'a mut B,
+    cp15: &'a mut Cp15,
+    privileged: bool,
+    fault: Option<TranslationFault>,
+}
+
+impl<B: Bus> MmuBus<'_, B> {
+    #[inline]
+    fn translate(&mut self, vaddr: u32, access: AccessType) -> Option<u32> {
+        if self.fault.is_some() {
+            return None;
+        }
+        match self.cp15.translate_va(self.inner, vaddr, access, self.privileged) {
+            Ok(paddr) => Some(paddr),
+            Err(f) => {
+                self.cp15.record_fault(f);
+                self.fault = Some(f);
+                None
+            }
+        }
+    }
+}
+
+impl<B: Bus> Bus for MmuBus<'_, B> {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.translate(addr, AccessType::Read)
+            .map(|p| self.inner.read8(p))
+            .unwrap_or(0)
+    }
+    fn read16(&mut self, addr: u32) -> u16 {
+        self.translate(addr, AccessType::Read)
+            .map(|p| self.inner.read16(p))
+            .unwrap_or(0)
+    }
+    fn read32(&mut self, addr: u32) -> u32 {
+        self.translate(addr, AccessType::Read)
+            .map(|p| self.inner.read32(p))
+            .unwrap_or(0)
+    }
+    fn write8(&mut self, addr: u32, val: u8) {
+        if let Some(p) = self.translate(addr, AccessType::Write) {
+            self.inner.write8(p, val);
+        }
+    }
+    fn write16(&mut self, addr: u32, val: u16) {
+        if let Some(p) = self.translate(addr, AccessType::Write) {
+            self.inner.write16(p, val);
+        }
+    }
+    fn write32(&mut self, addr: u32, val: u32) {
+        if let Some(p) = self.translate(addr, AccessType::Write) {
+            self.inner.write32(p, val);
+        }
+    }
+}
+
 impl Cpu {
     /// Construct a CPU in its post-reset Supervisor state.
     pub fn new() -> Self {
@@ -102,19 +162,119 @@ impl Cpu {
             return 1;
         }
 
+        // Check pending unmasked FIQ/IRQ lines before fetching the next instruction.
+        if !self.cpsr.f() && bus.fiq_pending() {
+            let pc = if self.cpsr.t() {
+                self.regs[15] & !1
+            } else {
+                self.regs[15] & !3
+            };
+            self.raise_exception(Exception::Fiq, pc);
+            self.cycles = self.cycles.wrapping_add(3);
+            return 3;
+        }
+        if !self.cpsr.i() && bus.irq_pending() {
+            let pc = if self.cpsr.t() {
+                self.regs[15] & !1
+            } else {
+                self.regs[15] & !3
+            };
+            self.raise_exception(Exception::Irq, pc);
+            self.cycles = self.cycles.wrapping_add(3);
+            return 3;
+        }
+
+        let mmu_on = self.cp15.mmu_enabled();
+        let priv_mode = self.mode().is_privileged();
+
         let (cycles, branched, instr_pc, step_size) = if self.cpsr.t() {
             let pc = self.regs[15] & !1;
-            let instr = bus.read16(pc);
+            let instr = if mmu_on {
+                match self.cp15.translate_va(bus, pc, AccessType::Fetch, priv_mode) {
+                    Ok(p) => bus.read16(p),
+                    Err(f) => {
+                        self.cp15.record_fault(f);
+                        self.raise_exception(Exception::PrefetchAbort, pc);
+                        self.cycles = self.cycles.wrapping_add(3);
+                        return 3;
+                    }
+                }
+            } else {
+                bus.read16(pc)
+            };
             // Thumb pipeline visibility: PC reads as instr_pc + 4.
             self.regs[15] = pc.wrapping_add(4);
-            let (cyc, br) = thumb::execute(self, bus, pc, instr);
+            let (cyc, br) = if mmu_on {
+                let saved_regs = self.regs;
+                let saved_cpsr = self.cpsr;
+                let mut cp15 = std::mem::take(&mut self.cp15);
+                let mut mbus = MmuBus {
+                    inner: bus,
+                    cp15: &mut cp15,
+                    privileged: priv_mode,
+                    fault: None,
+                };
+                let res = thumb::execute(self, &mut mbus, pc, instr);
+                let fault = mbus.fault;
+                self.cp15 = cp15;
+                if fault.is_some() {
+                    // ARM926EJ-S Base Restored Abort Model: undo base writeback / partial updates.
+                    self.set_cpsr(saved_cpsr);
+                    self.regs = saved_regs;
+                    self.raise_exception(Exception::DataAbort, pc);
+                    self.cycles = self.cycles.wrapping_add(3);
+                    return 3;
+                }
+                res
+            } else {
+                thumb::execute(self, bus, pc, instr)
+            };
             (cyc, br, pc, 2u32)
         } else {
             let pc = self.regs[15] & !3;
-            let instr = bus.read32(pc);
+            let instr = if mmu_on {
+                match self.cp15.translate_va(bus, pc, AccessType::Fetch, priv_mode) {
+                    Ok(p) => bus.read32(p),
+                    Err(f) => {
+                        self.cp15.record_fault(f);
+                        self.raise_exception(Exception::PrefetchAbort, pc);
+                        self.cycles = self.cycles.wrapping_add(3);
+                        return 3;
+                    }
+                }
+            } else {
+                bus.read32(pc)
+            };
             // ARM pipeline visibility: PC reads as instr_pc + 8.
             self.regs[15] = pc.wrapping_add(8);
-            let (cyc, br) = arm::execute(self, bus, pc, instr);
+            // CP15 MRC/MCR instructions never access memory, so execute them directly
+            // against `self.cp15` without swapping through `MmuBus`.
+            let is_cp15_reg = (instr & 0x0F00_0F10) == 0x0E00_0F10;
+            let (cyc, br) = if mmu_on && !is_cp15_reg {
+                let saved_regs = self.regs;
+                let saved_cpsr = self.cpsr;
+                let mut cp15 = std::mem::take(&mut self.cp15);
+                let mut mbus = MmuBus {
+                    inner: bus,
+                    cp15: &mut cp15,
+                    privileged: priv_mode,
+                    fault: None,
+                };
+                let res = arm::execute(self, &mut mbus, pc, instr);
+                let fault = mbus.fault;
+                self.cp15 = cp15;
+                if fault.is_some() {
+                    // ARM926EJ-S Base Restored Abort Model: undo base writeback / partial updates.
+                    self.set_cpsr(saved_cpsr);
+                    self.regs = saved_regs;
+                    self.raise_exception(Exception::DataAbort, pc);
+                    self.cycles = self.cycles.wrapping_add(3);
+                    return 3;
+                }
+                res
+            } else {
+                arm::execute(self, bus, pc, instr)
+            };
             (cyc, br, pc, 4u32)
         };
 

@@ -1,15 +1,17 @@
-use sc6531e_emu::bus::{Sc6531eBus, mem_map};
+use sc6531e_emu::bus::{AccessType, Bus, Sc6531eBus, mem_map};
 use sc6531e_emu::cpu::Cpu;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::{env, fs, process};
 
 struct CliArgs {
-    bin: PathBuf,
+    bin: Option<PathBuf>,
     load_addr: u32,
     entry: u32,
     flash: Option<PathBuf>,
     sd: Option<PathBuf>,
     headless: bool,
+    recon: bool,
     steps: u64,
     stop_pc: Option<u32>,
     dump_fb: Option<PathBuf>,
@@ -28,6 +30,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut flash: Option<PathBuf> = None;
     let mut sd: Option<PathBuf> = None;
     let mut headless = false;
+    let mut recon = false;
     let mut steps: u64 = 100_000;
     let mut stop_pc: Option<u32> = None;
     let mut dump_fb: Option<PathBuf> = None;
@@ -58,6 +61,10 @@ fn parse_args() -> Result<CliArgs, String> {
                 ));
             }
             "--headless" => headless = true,
+            "--recon" => {
+                headless = true;
+                recon = true;
+            }
             "--steps" => {
                 let s = args.next().ok_or("missing count after --steps")?;
                 steps = s
@@ -76,8 +83,8 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: sc6531e-emu --bin <path> [--load-addr 0x14000000] [--entry <hex>] \
-                     [--flash <path>] [--sd <path>] [--headless --steps <N>] [--stop-pc <hex>] \
+                    "Usage: sc6531e-emu [--bin <path>] [--load-addr 0x14000000] [--entry <hex>] \
+                     [--flash <path>] [--sd <path>] [--headless|--recon --steps <N>] [--stop-pc <hex>] \
                      [--dump-fb <out.ppm>]"
                 );
                 process::exit(0);
@@ -86,14 +93,18 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
 
-    let bin = bin.ok_or("missing required --bin <path> (try --help)")?;
+    if bin.is_none() && flash.is_none() {
+        return Err("missing required --bin <path> or --flash <path> (try --help)".to_string());
+    }
+    let default_entry = if bin.is_some() { load_addr } else { mem_map::NOR_BASE };
     Ok(CliArgs {
         bin,
         load_addr,
-        entry: entry.unwrap_or(load_addr),
+        entry: entry.unwrap_or(default_entry),
         flash,
         sd,
         headless,
+        recon,
         steps,
         stop_pc,
         dump_fb,
@@ -126,13 +137,15 @@ fn main() {
         }
     }
 
-    let payload = fs::read(&args.bin).unwrap_or_else(|e| {
-        eprintln!("error reading --bin {}: {e}", args.bin.display());
-        process::exit(1);
-    });
-    if let Err(e) = bus.load_bytes(args.load_addr, &payload) {
-        eprintln!("error loading payload: {e}");
-        process::exit(1);
+    if let Some(bin_path) = &args.bin {
+        let payload = fs::read(bin_path).unwrap_or_else(|e| {
+            eprintln!("error reading --bin {}: {e}", bin_path.display());
+            process::exit(1);
+        });
+        if let Err(e) = bus.load_bytes(args.load_addr, &payload) {
+            eprintln!("error loading payload: {e}");
+            process::exit(1);
+        }
     }
 
     let mut cpu = Cpu::new();
@@ -140,9 +153,16 @@ fn main() {
 
     if args.headless {
         let mut executed = 0u64;
+        let mut pc_counts: HashMap<u32, u64> = HashMap::new();
+        let mut cp15_ops: HashMap<(bool, u8, u8, u8, u8), (u32, u64)> = HashMap::new();
+        let mut exc_hits: HashMap<(u32, u32), u64> = HashMap::new();
+        if args.recon {
+            bus.print_unhandled = false;
+        }
         for _ in 0..args.steps {
+            let pc = cpu.pc();
             if let Some(target) = args.stop_pc
-                && cpu.pc() == target
+                && pc == target
             {
                 println!(
                     "Hit --stop-pc 0x{target:08X} at step={executed}: \
@@ -159,7 +179,46 @@ fn main() {
                 );
                 break;
             }
-            bus.current_pc = cpu.pc();
+            if args.recon {
+                *pc_counts.entry(pc).or_insert(0) += 1;
+                if executed > 0
+                    && matches!(
+                        pc,
+                        0x04 | 0x08 | 0x0C | 0x10 | 0x18 | 0x1C
+                            | 0xFFFF_0004 | 0xFFFF_0008 | 0xFFFF_000C
+                            | 0xFFFF_0010 | 0xFFFF_0018 | 0xFFFF_001C
+                    )
+                {
+                    *exc_hits.entry((pc, cpu.lr())).or_insert(0) += 1;
+                }
+                if !cpu.cpsr.t() {
+                    let fetch_pa = cpu
+                        .cp15
+                        .translate_va(&mut bus, pc & !3, AccessType::Fetch, cpu.mode().is_privileged());
+                    if let Ok(pa) = fetch_pa {
+                        let instr = bus.read32(pa);
+                        if (instr & 0x0F00_0F10) == 0x0E00_0F10 {
+                            let is_mrc = (instr & (1 << 20)) != 0;
+                            let op1 = ((instr >> 21) & 0x7) as u8;
+                            let crn = ((instr >> 16) & 0xF) as u8;
+                            let rd = ((instr >> 12) & 0xF) as usize;
+                            let op2 = ((instr >> 5) & 0x7) as u8;
+                            let crm = (instr & 0xF) as u8;
+                            let val = if is_mrc {
+                                cpu.cp15.read(op1, crn, crm, op2)
+                            } else {
+                                cpu.reg(rd)
+                            };
+                            let entry = cp15_ops
+                                .entry((is_mrc, op1, crn, crm, op2))
+                                .or_insert((val, 0));
+                            entry.0 = val;
+                            entry.1 += 1;
+                        }
+                    }
+                }
+            }
+            bus.current_pc = pc;
             let cyc = cpu.step(&mut bus);
             bus.tick(cyc);
             executed += 1;
@@ -168,13 +227,42 @@ fn main() {
             }
         }
         println!(
-            "Headless done: steps={executed} cycles={} PC=0x{:08X} CPSR=0x{:08X} T={} unhandled_mmio={}",
+            "Headless done: steps={executed} cycles={} PC=0x{:08X} CPSR=0x{:08X} T={} MMU={} V={} zip_decodes={} unhandled_mmio={}",
             cpu.cycles,
             cpu.pc(),
             cpu.cpsr.raw(),
             cpu.cpsr.t() as u8,
+            cpu.cp15.mmu_enabled() as u8,
+            cpu.cp15.high_vectors() as u8,
+            bus.zip.decode_count,
             bus.unhandled_count(),
         );
+        if args.recon {
+            println!("=== CP15 accesses ({} unique) ===", cp15_ops.len());
+            let mut cp_list: Vec<_> = cp15_ops.into_iter().collect();
+            cp_list.sort_by_key(|&((is_mrc, op1, crn, crm, op2), _)| (crn, crm, op1, op2, is_mrc));
+            for ((is_mrc, op1, crn, crm, op2), (val, cnt)) in cp_list {
+                let op = if is_mrc { "MRC" } else { "MCR" };
+                println!("  {op} p15, {op1}, rX, c{crn}, c{crm}, {op2}  last_val=0x{val:08X} (x{cnt})");
+            }
+            println!("=== Unhandled MMIO ({} unique) ===", bus.unhandled_log.len());
+            for line in bus.unhandled_log.iter().take(40) {
+                println!("  {line}");
+            }
+            if bus.unhandled_log.len() > 40 {
+                println!("  ... ({} more omitted)", bus.unhandled_log.len() - 40);
+            }
+            println!("=== Exception vector hits ({} unique) ===", exc_hits.len());
+            for ((vec, lr), cnt) in &exc_hits {
+                println!("  vec=0x{vec:08X} LR=0x{lr:08X} (x{cnt})");
+            }
+            println!("=== Top 12 hottest PCs ===");
+            let mut hot: Vec<_> = pc_counts.into_iter().collect();
+            hot.sort_by_key(|&(_, c)| std::cmp::Reverse(c));
+            for (pc, cnt) in hot.into_iter().take(12) {
+                println!("  PC=0x{pc:08X} (x{cnt})");
+            }
+        }
         if let Some(out) = &args.dump_fb {
             if let Err(e) = bus.display.gc9106.write_ppm(out) {
                 eprintln!("error writing framebuffer {}: {e}", out.display());
