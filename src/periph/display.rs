@@ -307,10 +307,12 @@ impl Lcm {
     }
 }
 
-/// LCDC controller (`0x20D0_0000`) backing registers and refresh trigger.
+/// LCDC controller (`0x20D0_0000`) backing registers, refresh trigger, and frame-end IRQ.
 #[derive(Clone, Debug, Default)]
 pub struct Lcdc {
     regs: HashMap<u32, u32>,
+    irq_en: u32,
+    irq_raw: u32,
     pub last_refresh: Option<LcdcRefresh>,
 }
 
@@ -342,10 +344,18 @@ impl Lcdc {
         Self::default()
     }
 
+    #[inline]
+    pub const fn irq_asserted(&self) -> bool {
+        (self.irq_raw & self.irq_en) != 0
+    }
+
     pub fn read32(&self, offset: u32) -> u32 {
         match offset {
-            // IRQ raw: bit 0 = 1 (frame-end ready).
-            0x11C => *self.regs.get(&0x11C).unwrap_or(&0) | 1,
+            0x110 => self.irq_en,
+            // Masked IRQ status (raw & en).
+            0x118 => self.irq_raw & self.irq_en,
+            // IRQ raw: bit 0 = 1 (frame-end ready) for bare-metal Stage 1 polling.
+            0x11C => self.irq_raw | 1,
             _ => *self.regs.get(&offset).unwrap_or(&0),
         }
     }
@@ -363,7 +373,19 @@ impl Lcdc {
     /// - `+0x34` = `img.disp_xy` (`x | y << 16`).
     pub fn write32(&mut self, offset: u32, val: u32) -> Option<LcdcRefresh> {
         self.regs.insert(offset, val);
+        match offset {
+            0x110 => {
+                self.irq_en = val;
+                return None;
+            }
+            0x114 => {
+                self.irq_raw &= !val;
+                return None;
+            }
+            _ => {}
+        }
         if offset == 0x00 && (val & (1 << 3)) != 0 {
+            self.irq_raw |= 1;
             let disp_size = *self
                 .regs
                 .get(&0x04)

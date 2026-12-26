@@ -18,14 +18,14 @@ Built completely from scratch with a custom CPU interpreter core — **no Unicor
 ### Stage 2 — Stock MOCOR / ThreadX RTOS (In Progress)
 Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S reset vector (`0x0000_0000`, `CPSR = 0x0000_00D3`):
 - Enables the **ARM926EJ-S CP15 MMU** (`TTBR = 0x043C_0000`, 1 MiB sections + 2-level coarse/fine pages, Base Restored Abort Model)
-- Runs demand-paged **ZIPDEC** hardware LZMA decompression (**`zip_decodes = 1,394`**)
+- Runs demand-paged **ZIPDEC** hardware LZMA decompression (**`zip_decodes = 1,648`**)
 - Emits its first **UART0** HDLC diagnostic frame
-- Renders and clears the official red-and-white **itel boot logo** (**`20,480 / 20,480`** non-black pixels, 77 unique colors)
-- Completes Bluetooth/CP2 HCI init over SHM2 (`0xFCA1`, `0x0C03`, `0x1005`, `0x0C33`, ...), releases `Mutex_Stack`, and unblocks `T_P_APP` (`runs = 47`)
-- Enters live **ThreadX RTOS scheduling** and runs assert-free across **`63.4M` steps** (`189.21 s` simulated) with **`4,734` IRQs** and **`4,680` `WFI` idle fast-forwards**
+- Renders the official **itel boot logo** and full colorful **animated itel boot sequence** (`20,480 / 20,480` non-black pixels, **310 unique colors**) driven by real **`LCDC` frame-end IRQs** (`INTC0` bit 22)
+- Completes Bluetooth/CP2 HCI init over SHM2 (`0xFCA1`, `0x0C03`, `0x1005`, `0x0C33`, ...), releases `Mutex_Stack`, and runs `T_P_APP` (`runs = 155`)
+- Runs **assert-free for 150M steps** (`14.44 s` simulated) with **`620` IRQs** (`TIM0`, `LCDC`, `DSP`, `BT/CP2 IPC`, `PMIC RTC`), **`447` `WFI` idle fast-forwards**, and **`unhandled_mmio = 0`**
 
 **Still WIP (Stage 2):**
-- Clearing the post-logo `SCI_ASSERT` at `step = 63,419,460` (`LR = 0x0400_FBA7`, `r2 = 0x8100_3000`) and wiring the newly reached `0x8A00_2xxx` / `0x8900_00xx` peripherals (`80` unhandled MMIO hits) to render the MOCOR home screen
+- Pushing past the boot animation (`PC = 0x0002_5F5C..0x0002_5F60` hot loop at `step = 150M`) to the MOCOR home screen
 - Audio codec / speaker output
 - Live GUI cold-boot polish for stock `flash.bin` (headless `--recon` is the primary Stage 2 bring-up loop)
 
@@ -53,7 +53,7 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 | `0x2070_0000` | **SDIO0** | SDHCI/Spreadtrum SDMA block engine (`CMD0/2/3/6/7/8/9/12/13/16/17/18/24/25/55/ACMD41`) with write-through `--sd` image persistence |
 | `0x2080_0000` / `0x6000_0000` | **SPI1 / LCM** | LCM bus & window routed to **GC9106** (`CASET`, `RASET`, `RAMWR`, `MADCTL`, `RDDID`, `RDID4`) |
 | `0x20A0_0000` | **SFC** | SPI Flash Controller command engine (`0x9F` JEDEC ID `0xEF4016`, `0x03/0x0B/0x3B/0x6B/0xBB/0xEB` read, `0x02/0x32` in-memory page program, `0x20/0x52/0xD8` erase) |
-| `0x20D0_0000` | **LCDC** | Display controller with dynamic `128×160` / `160×128` blit and `bg_color` out-of-rect clearing |
+| `0x20D0_0000` | **LCDC** | Display controller with dynamic `128×160` / `160×128` blit, `bg_color` clearing, and frame-end IRQ (`INTC0` bit 22) |
 | `0x20E0_0000` | **ZIPDEC** | Zero-dependency native Rust Spreadtrum `0x5A` LZMA decompressor (direct & windowed modes, `INTC1` bit 13) |
 | `0x3000_0000` / `0x3010_0000` | **DSP / BT Shared Memory** | Primary boot-ack (`+0xFE0 → +0xFE4 = 1`) & mailbox (`INTC0` bit 21) + secondary 64 KiB SHM2 window (`0x3010_0320` ready handshake on `0x8B00_2068` bit 26; BT/CP2 HCI TX `0x3010_0400` / RX `0x3010_05F4` with Command Complete reply via `0x8B00_0160` bits 12/13 → `INTC0` bits 29/30) |
 | `0x4000_0000` | **Internal SRAM** | 128 KiB (reset SVC stack at `0x4000_2000`, FDL1 at `0x4000_4000`) |
@@ -65,8 +65,10 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 | `0x8300_0000` | **UART0** | TX bytes forwarded to `stderr` |
 | `0x8700_0000` | **Keypad** | 5×5 matrix event queue (`(col << 4) | row` in `KPD_KEY_STATUS`), press/release interrupts, `INT_CLR` |
 | `0x8800_0000` | **RF Cal / Control** | R/W backing with ready bits at `0x2038` (bit 0), `0x20CC` (bit 16), `0x20E0` (bits 28 & 24) |
+| `0x8900_0000` | **SIM0** | R/W register backing (`sim0_8900`) |
 | `0x8A00_0000` | **GPIO** | Multi-bank `DATA`/`DMSK`/`DIR`/`IEV`/`IE`/`RIS`/`MIS`/`IC` |
 | `0x8A00_1000` | **Digital EIC** | Active-low headset detect default high (`1 << 1`), wired to `INTC0` bit 11 |
+| `0x8A00_2000` | **AUX (`0x8A00_2xxx`)** | R/W register backing (`aux_8a00_2000`) |
 | `0x8B00_0000` | **AON APB / GR** | Chip ID (`0x3632_0000`, `0x5343_3635`, `0x0000_0001`), SET/CLR aliases, power-domain `0x274 → 0x278` handshake, DSP INT status/clear (`0x140`/`0x160`) |
 | `0x8C00_0000` | **Pinmux** | R/W register backing |
 | `0x8D00_0000` / `0x8D20_0000` | **AFE / Clock Gen** | R/W register backing |
@@ -80,7 +82,7 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 Requires Rust (2024 edition) with cached offline dependencies (`eframe`/`egui` 0.27.2; `serde`/`serde_json` for optional dev tests).
 
 ```bash
-# Run the full test suite (65 unit & integration tests)
+# Run the full test suite (67 unit & integration tests)
 cargo test --offline
 
 # Build the optimized release binary

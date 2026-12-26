@@ -11,7 +11,7 @@ Read this before modifying `sc6531e-emu`. These rules prevent regressions across
    - Always pass `--offline` to Cargo:
      - `cargo test --offline`
      - `cargo build --offline --release`
-   - Every turn must end with **0 warnings** and **all tests passing** (currently `65/65`: 15 lib, 10 `armv5te`, 39 `sc6531e_bus`, 1 `single_step`).
+   - Every turn must end with **0 warnings** and **all tests passing** (currently `67/67`: 15 lib, 10 `armv5te`, 41 `sc6531e_bus`, 1 `single_step`).
 
 2. **Protect External Files & Read-Only References:**
    - `/mnt/hdd/nokia105-emu` is a **strictly read-only** hardware reference. Never modify it and never copy proprietary assets from it.
@@ -51,10 +51,10 @@ Read this before modifying `sc6531e-emu`. These rules prevent regressions across
 
 ## Immediate Next Mission
 
-Stage 2 has now **cleared BT/CP2 HCI init**, released **`Mutex_Stack`** (`0x0428_7E88`), unblocked **`T_P_APP`** (`0x0408_28A0`, `runs: 19 → 47`), and torn down the **itel boot logo** (`zip_decodes = 1,394`, +644 new pages):
+Stage 2 now runs **150M steps assert-free** with the **full colorful itel boot animation rendering live** (`20,480 / 20,480` non-black, `310` unique colors, `LCDC` frame-end IRQ on `INTC0` bit 22):
 - **Latest verified recon (`--steps 150000000 --stop-pc 0x00001cfc`):**
-  - Stopped at `step = 63,419,460`, `PC = 0x0000_1CFC`, `LR = 0x0400_FBA7`, `SP = 0x0434_C6A0`, `r0 = 0x0002_C4C2`, `r1 = 0x0002_BF20`, `r2 = 0x8100_3000`, `CPSR = 0x2000_0033`
-  - `cycles = 39,355,277,554` (`t = 189.21 s`), `zip_decodes = 1,394`, `unhandled_mmio = 80` (`0x8A00_2xxx`, `0x8900_00xx`), `1,154` unique exception vector hits, `WFI = 4,680`
-  - `0x042C_6DC0[0..4] = [0, 1, 1, 0]`, `Mutex_Stack` `own_cnt = 0`, `T_P_APP` `runs = 47` (`state = 7` EVFLG), `0x0409_A7FC` `state = 5` QUEUE
-  - Framebuffer: cleared (`0 / 20,480` non-black) after the itel boot logo
-- **First action:** Disassemble `0x0400_FBA7` (the new `SCI_ASSERT` caller with `r2 = 0x8100_3000`) and identify/wire the `0x8A00_2xxx` and `0x8900_00xx` peripherals.
+  - Completed all `150,000,000` steps with **zero `SCI_ASSERT`s**: `PC = 0x0002_5F5C`, `CPSR = 0x0000_00B3`, `T = 1`, `MMU = 1`, `V = 0`
+  - `cycles = 3,002,993,731` (`t = 14.44 s`), **`zip_decodes = 1,648`**, **`unhandled_mmio = 0`**, `1,379` unique exception vector hits, `WFI = 447`, `620` IRQs (`TIM0`: `x445`, `LCDC`: `x96`, `DSP`: `x26` + `x1`, `IPC/other`: `x52`)
+  - `T_P_APP` (`0x0408_28A0`): `runs = 155`
+  - Framebuffer: animated **itel** boot sequence (`mocor_lcdirq_02.png` → `04.png` → `06.png`, `20,480 / 20,480` non-black, `310` unique colors)
+- **First action:** Disassemble `0x0002_5F5C..0x0002_5F60` (`x23.5M` hot loop) and continue past the animation into the MOCOR home screen.

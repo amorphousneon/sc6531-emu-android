@@ -1310,3 +1310,41 @@ fn dsp_shm2_3010_handshake_on_aon_reset_release() {
     assert_eq!(bus.read32(0x3010_03F8), 0);
     assert_eq!(bus.unhandled_count(), 0);
 }
+
+#[test]
+fn sim0_8900_and_aux_8a00_2000_rw() {
+    let mut bus = Sc6531eBus::new();
+    bus.write32(0x8900_0018, 0x0000_A003);
+    assert_eq!(bus.read32(0x8900_0018), 0x0000_A003);
+    bus.write32(0x8900_0020, 0x0000_0BA0);
+    assert_eq!(bus.read32(0x8900_0020), 0x0000_0BA0);
+    bus.write32(0x8A00_2038, 0x0000_9999);
+    assert_eq!(bus.read32(0x8A00_2038), 0x0000_9999);
+    bus.write32(0x8A00_200C, 0x0000_01A0);
+    assert_eq!(bus.read32(0x8A00_200C), 0x0000_01A0);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn lcdc_frame_end_irq_fires_intc0_bit22_and_clears() {
+    let mut bus = Sc6531eBus::new();
+    // Fresh LCDC keeps raw bit 0 readable as 1 for Stage 1 polling without raising INTC0.
+    assert_eq!(bus.read32(0x20D0_011C) & 1, 1);
+    assert_eq!(bus.intc0.irq_raw & (1 << 22), 0);
+
+    // Enable LCDC frame-end IRQ (+0x110).
+    bus.write32(0x20D0_0110, 1);
+    assert_eq!(bus.read32(0x20D0_0118), 0);
+    assert_eq!(bus.intc0.irq_raw & (1 << 22), 0);
+
+    // Trigger refresh (CTRL +0x00 bit 3) -> asserts INTC0 bit 22 and masked status +0x118.
+    bus.write32(0x20D0_0000, 1 << 3);
+    assert_eq!(bus.read32(0x20D0_0118) & 1, 1);
+    assert_ne!(bus.intc0.irq_raw & (1 << 22), 0);
+
+    // Clear via IRQ_CLR (+0x114) -> deasserts INTC0 bit 22.
+    bus.write32(0x20D0_0114, 1);
+    assert_eq!(bus.read32(0x20D0_0118), 0);
+    assert_eq!(bus.intc0.irq_raw & (1 << 22), 0);
+    assert_eq!(bus.unhandled_count(), 0);
+}

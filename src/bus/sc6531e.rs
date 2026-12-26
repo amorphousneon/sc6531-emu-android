@@ -40,6 +40,8 @@ pub struct Sc6531eBus {
     dma_regs: HashMap<u32, u32>,
     aux_8200_3000: HashMap<u32, u32>,
     rf_8800: HashMap<u32, u32>,
+    sim0_8900: HashMap<u32, u32>,
+    aux_8a00_2000: HashMap<u32, u32>,
     afe_8d00: HashMap<u32, u32>,
     sys_8f00: HashMap<u32, u32>,
 
@@ -85,6 +87,8 @@ impl Sc6531eBus {
             dma_regs: HashMap::new(),
             aux_8200_3000: HashMap::new(),
             rf_8800: HashMap::new(),
+            sim0_8900: HashMap::new(),
+            aux_8a00_2000: HashMap::new(),
             afe_8d00: HashMap::new(),
             sys_8f00: HashMap::new(),
             current_pc: 0,
@@ -230,8 +234,12 @@ impl Sc6531eBus {
             0x8800_20CC => *self.rf_8800.get(&0x20CC).unwrap_or(&0) | (1 << 16),
             0x8800_20E0 => *self.rf_8800.get(&0x20E0).unwrap_or(&0) | (1 << 28) | (1 << 24),
             0x8800_0000..=0x8800_FFFF => *self.rf_8800.get(&(addr - 0x8800_0000)).unwrap_or(&0),
+            0x8900_0000..=0x8900_0FFF => *self.sim0_8900.get(&(addr - 0x8900_0000)).unwrap_or(&0),
             0x8A00_0000..=0x8A00_0FFF => self.gpio.read32(addr - mem_map::GPIO_BASE),
             0x8A00_1000..=0x8A00_10FF => self.eic.read32(addr - 0x8A00_1000),
+            0x8A00_2000..=0x8A00_2FFF => {
+                *self.aux_8a00_2000.get(&(addr - 0x8A00_2000)).unwrap_or(&0)
+            }
             0x8B00_0140 => self.dsp.read_int_sts(),
             0x8B00_0000..=0x8B00_FFFF => self.aon_apb.read32(addr - mem_map::AON_APB_BASE),
             0x8C00_0000..=0x8C00_0FFF => self.pinmux.read32(addr - mem_map::PINMUX_BASE),
@@ -271,6 +279,7 @@ impl Sc6531eBus {
                 if let Some(refresh) = self.display.lcdc.write32(addr - mem_map::LCDC_BASE, val) {
                     self.copy_lcdc_framebuffer(refresh);
                 }
+                self.intc0.set_irq(22, self.display.lcdc.irq_asserted());
             }
             0x20E0_0000..=0x20E0_0FFF => {
                 if let Some(action) = self.zip.write32(addr - mem_map::ZIPDEC_BASE, val) {
@@ -310,11 +319,17 @@ impl Sc6531eBus {
             0x8800_0000..=0x8800_FFFF => {
                 self.rf_8800.insert(addr - 0x8800_0000, val);
             }
+            0x8900_0000..=0x8900_0FFF => {
+                self.sim0_8900.insert(addr - 0x8900_0000, val);
+            }
             0x8A00_0000..=0x8A00_0FFF => self.gpio.write32(addr - mem_map::GPIO_BASE, val),
             0x8A00_1000..=0x8A00_10FF => {
                 self.eic.write32(addr - 0x8A00_1000, val);
                 self.intc0
                     .set_irq(DIGITAL_EIC_INTC0_BIT, self.eic.irq_asserted());
+            }
+            0x8A00_2000..=0x8A00_2FFF => {
+                self.aux_8a00_2000.insert(addr - 0x8A00_2000, val);
             }
             0x8B00_0140 => {
                 self.dsp.write_int_set(val);
