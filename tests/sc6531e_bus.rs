@@ -1432,26 +1432,26 @@ fn lcdc_img0_4250_plus_full_osd1_argb8888_composites_wallpaper_and_partial_bar()
 }
 
 #[test]
-fn keypad_irq_asserts_intc0_bit9_and_clears() {
+fn keypad_irq_asserts_intc0_bit12_and_clears() {
     let mut bus = Sc6531eBus::new();
     // Enable keypad press+release interrupts (bits 0 and 4).
     bus.write32(0x8700_0004, (1 << 0) | (1 << 4));
-    assert_eq!(bus.intc0.irq_raw & (1 << 9), 0);
+    assert_eq!(bus.intc0.irq_raw & (1 << 12), 0);
 
-    // Press -> raises KPD_INT_RAW/MASK and INTC0 bit 9.
+    // Press -> raises KPD_INT_RAW/MASK and INTC0 bit 12.
     bus.set_key(0x11, true);
     assert_ne!(bus.read32(0x8700_000C) & (1 << 0), 0);
-    assert_ne!(bus.intc0.irq_raw & (1 << 9), 0);
+    assert_ne!(bus.intc0.irq_raw & (1 << 12), 0);
 
-    // Release queues behind press; clearing press advances to release (still asserting IRQ 9).
+    // Release queues behind press; clearing press advances to release (still asserting IRQ 12).
     bus.set_key(0x11, false);
     bus.write32(0x8700_0010, 1 << 0);
     assert_ne!(bus.read32(0x8700_000C) & (1 << 4), 0);
-    assert_ne!(bus.intc0.irq_raw & (1 << 9), 0);
+    assert_ne!(bus.intc0.irq_raw & (1 << 12), 0);
 
-    // Clearing release empties queue and deasserts INTC0 bit 9.
+    // Clearing release empties queue and deasserts INTC0 bit 12.
     bus.write32(0x8700_0010, 1 << 4);
     assert_eq!(bus.read32(0x8700_000C), 0);
-    assert_eq!(bus.intc0.irq_raw & (1 << 9), 0);
+    assert_eq!(bus.intc0.irq_raw & (1 << 12), 0);
     assert_eq!(bus.unhandled_count(), 0);
 }

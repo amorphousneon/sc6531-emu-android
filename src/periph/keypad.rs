@@ -15,7 +15,7 @@ pub const REG_INT_MASK: u32 = 0x0C;
 pub const REG_INT_CLR: u32 = 0x10;
 pub const REG_KEY_STATUS: u32 = 0x2C;
 /// Keypad interrupt line on `INTC0` (verified from ThreadX IRQ table).
-pub const KEYPAD_INTC0_BIT: u32 = 9;
+pub const KEYPAD_INTC0_BIT: u32 = 12;
 
 pub const INT_PRESS_SLOT0: u32 = 1 << 0;
 pub const INT_RELEASE_SLOT0: u32 = 1 << 4;

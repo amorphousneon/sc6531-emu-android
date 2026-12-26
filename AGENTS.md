@@ -51,9 +51,10 @@ Read this before modifying `sc6531e-emu`. These rules prevent regressions across
 
 ## Immediate Next Mission
 
-Stage 2 now renders the **COMPLETE, LOCKED MOCOR Home Screen** (`mocor_home_complete.png`: **`00:00`**, **`01/01/2021 FRI`**, **`1/2 Insert SIM`**, **`Menu / Contacts`**, Dual **SIM1/SIM2**, blue **`BT`**, green **battery** over the vibrant pink/yellow/green/blue `itel` wallpaper!) with `unhandled_mmio = 0` and **`71/71` tests green**:
+Stage 2 now renders the **COMPLETE, LOCKED MOCOR Home Screen** (`mocor_home_complete.png`: **`00:00`**, **`01/01/2021 FRI`**, **`1/2 Insert SIM`**, **`Menu / Contacts`**, Dual **SIM1/SIM2**, blue **`BT`**, green **battery** over the pink/yellow/green/blue `itel` wallpaper) with `unhandled_mmio = 0`, **`71/71` tests green**, and live `INTC0` bit 12 keypad IRQs verified:
 - **Latest verified state (`zip_decodes = 2,174`, `unhandled_mmio = 0`, `735` IRQs):**
-  - Steady-state @ `85M` steps (`mocor_home_complete.png`): `128×160`, **`18,253 / 20,480`** non-black px, **`148`** unique colors.
-  - `T_P_APP` (`0x0408_28A0`, `runs = 167`) idle on `"Q_P_APP"`, `T_LCD` (`0x0428_6800`, `runs = 149`) idle on `"LCD TASK SEMAPHORE"`.
-  - **`0x0000_BB99` discovery:** Disassembly proved `INTC0` bit 9 is **`TIM5`**, NOT `KEYPAD`!
-- **First action:** Find the true SC6531E `KEYPAD` `INTC0` bit from the `0x8700_0000` driver init in `flash.bin`, rewire `KEYPAD_INTC0_BIT` from `9` to the real line, and verify `Z` (`Menu`) / `X` (`Contacts`) open the MOCOR menus live in the GUI!
+  - `KEYPAD_INTC0_BIT` is now **`12`** (not `9`, which was `TIM5`); `keypad_irq_asserts_intc0_bit12_and_clears` passes.
+  - GUI idle WFI skipping (`src/ui/mod.rs`) is capped via `frame_skip_left = 3_328_000` (~16 ms @ 208 MHz) inside a labeled `'frame:` loop so MOCOR stays alive in IRAM (`0x4000_014C`/`0x4000_0150`) instead of speedrunning 2 minutes of idle time into `PC: 0x0000_1C2C`.
+  - `[KPD IRQ]` runtime traces confirm MOCOR's real keypad ISR (`0x0002_7926`) fires on press (`raw=0x1`) and release (`raw=0x10`) and clears cleanly (`raw=0x0`, `status=0x8`).
+  - **Dirty working tree:** `src/bus/sc6531e.rs` currently has temporary `[KPD IRQ]` and `[LCDC]` `eprintln!` probes (remove once resolved) and stale `bit 9` doc comments on `sync_keypad_irq()`.
+- **First action:** Disassemble `0x278a0..0x27980` (`0x0002_7926` keypad ISR) and `0x2aa60..0x2aab0` in `flash.bin` and trace `0x8700_0000` **reads** to find why cleared press/release events (`0x00`, `0x11`, `0x20`, digits) do not trigger a new UI commit or open `Menu` / `Contacts`, then strip the temporary probes and verify `0` warnings.

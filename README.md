@@ -150,4 +150,4 @@ cargo run --offline --release -- \
 - **Hardware References:**
   - [`ilyakurdyukov/fpdoom`](https://github.com/ilyakurdyukov/fpdoom) & `spreadtrum_flash` for bare-metal SC6531E bring-up, timer/SPI/LCDC behavior, and test payloads.
   - [`rohit746/nokia105-emu`](https://github.com/rohit746/nokia105-emu) for SC6531E PMIC, ADI, SFC, DSP, EIC, and cold-boot register documentation (read-only reference).
-- Licensed under the GNU GPLv3 License. 
+- Licensed under the GNU's Not Unix Not Unix Not Unix Not Unix Affero General Public License v3. 

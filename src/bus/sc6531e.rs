@@ -141,6 +141,20 @@ impl Sc6531eBus {
             crate::periph::keypad::KEYPAD_INTC0_BIT,
             self.keypad.irq_asserted(),
         );
+        if self.keypad.irq_asserted()
+            || self.keypad.read32(crate::periph::keypad::REG_INT_RAW) != 0
+            || self.current_pc < 0x4000_0000
+            {
+                eprintln!(
+                    "[KPD IRQ] asserted={} raw=0x{:x} en=0x{:x} intc0_en12={} status=0x{:x} pc=0x{:08x}",
+                    self.keypad.irq_asserted(),
+                          self.keypad.read32(crate::periph::keypad::REG_INT_RAW),
+                          self.keypad.read32(crate::periph::keypad::REG_INT_EN),
+                          (self.intc0.irq_en >> 12) & 1,
+                          self.keypad.read32(crate::periph::keypad::REG_KEY_STATUS),
+                          self.current_pc,
+                );
+            }
     }
 
     /// Update a keypad matrix key and immediately propagate `INTC0` bit 9.
@@ -499,6 +513,27 @@ impl Sc6531eBus {
 
         // If MOCOR flips its un-written-back composite target (IMG0 == OSD1 RGB565), keep
         // the already-composited framebuffer instead of reverting to the stale boot logo.
+        let osd1_info = r.osd1.map(|o| {
+            let fmt = if o.format == crate::periph::display::OsdFormat::Argb8888 {
+                "ARGB8888"
+            } else if o.format == crate::periph::display::OsdFormat::Rgb565 {
+                "RGB565"
+            } else {
+                "other"
+            };
+            format!("{fmt}@0x{:08x}", o.base_addr)
+        });
+        eprintln!(
+            "[LCDC] pc=0x{:08x} en={} img0=0x{:08x} bg=0x{:04x} osd1={} partial={} self_flip={} had_comp={}",
+            self.current_pc,
+            r.layer_enabled,
+            r.base_addr,
+            r.bg_color,
+            osd1_info.as_deref().unwrap_or("none"),
+                    is_partial_osd1,
+                    is_redundant_self_flip,
+                    self.display.lcdc.has_composited_frame,
+        );
         if is_redundant_self_flip && self.display.lcdc.has_composited_frame {
             self.display.refreshed = true;
             return;

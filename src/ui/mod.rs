@@ -453,7 +453,8 @@ impl eframe::App for EmulatorApp {
 
         if !self.paused && !self.cpu.halted {
             let start = Instant::now();
-            while start.elapsed() < FRAME_BUDGET && !self.cpu.halted {
+            let mut frame_skip_left: u32 = 3_328_000; // ~16 ms @ 208 MHz
+            'frame: while start.elapsed() < FRAME_BUDGET && !self.cpu.halted {
                 // Sync wall-clock SYST_VALUE only in Stage 1 realtime mode.
                 if self.realtime_syst {
                     self.bus.timer.sync_realtime();
@@ -467,20 +468,25 @@ impl eframe::App for EmulatorApp {
                             self.bus.timer.syst_cycles_per_ms = 208_000;
                         }
                         if !self.bus.irq_pending() && !self.bus.fiq_pending() {
-                            let skip = self.bus.idle_skip_cycles();
+                            let skip = self.bus.idle_skip_cycles().min(frame_skip_left);
                             self.bus.tick(skip);
                             self.cpu.cycles = self.cpu.cycles.wrapping_add(skip as u64);
+                            frame_skip_left = frame_skip_left.saturating_sub(skip);
+                            if frame_skip_left == 0 {
+                                break 'frame;
+                            }
+                            break;
                         }
                     }
                     if self.cpu.halted {
-                        break;
+                        break 'frame;
                     }
                 }
                 self.stat_steps += STEP_CHUNK as u64;
                 if self.bus.display.refreshed {
                     self.bus.display.refreshed = false;
                     self.stat_frames += 1;
-                    break;
+                    break 'frame;
                 }
             }
         }
