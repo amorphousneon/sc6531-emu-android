@@ -1184,3 +1184,129 @@ fn aux_8200_30xx_and_sys_8f00_rw() {
     assert_eq!(bus.read32(0x8F00_0018), 0x0000_002D);
     assert_eq!(bus.unhandled_count(), 0);
 }
+
+#[test]
+fn pmic_rtc_set_time_alarm_and_intc1_irq36() {
+    let mut bus = Sc6531eBus::new();
+
+    // Default RTC date is 2023-01-01 (day 0x20D1) and spare is 0xBB00.
+    assert_eq!(bus.read16(0x8200_118C), 0x20D1);
+    assert_eq!(bus.read16(0x8200_11D0), 0xBB00);
+
+    // Enable RTC interrupt enable mask (0xFF1F) and ANA_INT_RTC (bit 2).
+    bus.write16(0x8200_11B0, 0xFF1F);
+    bus.write16(0x8200_1028, 1 << 2);
+    assert_eq!(bus.intc1.irq_raw & (1 << 4), 0);
+
+    // Writing SET seconds/minutes/hours/days updates counters and latches bits [11:8].
+    bus.write16(0x8200_1190, 30);
+    bus.write16(0x8200_1194, 45);
+    bus.write16(0x8200_1198, 12);
+    bus.write16(0x8200_119C, 0x2100);
+    assert_eq!(bus.read16(0x8200_1180), 30);
+    assert_eq!(bus.read16(0x8200_1184), 45);
+    assert_eq!(bus.read16(0x8200_1188), 12);
+    assert_eq!(bus.read16(0x8200_118C), 0x2100);
+    assert_eq!(bus.read16(0x8200_11B4) & 0x0F00, 0x0F00);
+    assert_eq!(bus.read16(0x8200_1020) & (1 << 2), 1 << 2);
+    assert_ne!(bus.intc1.irq_raw & (1 << 4), 0, "RTC asserts INTC1 bit 4 (IRQ 36)");
+
+    // Clearing via RTC_INT_CLR (0x8200_11B8) drops status and INTC1 bit 4.
+    bus.write16(0x8200_11B8, 0x0F00);
+    assert_eq!(bus.read16(0x8200_11B4), 0);
+    assert_eq!(bus.read16(0x8200_1020), 0);
+    assert_eq!(bus.intc1.irq_raw & (1 << 4), 0);
+
+    // Writing ALARM seconds/minutes/hours/days latches bits [15:12] and raises IRQ 36.
+    bus.write16(0x8200_11A0, 10);
+    bus.write16(0x8200_11A4, 20);
+    bus.write16(0x8200_11A8, 6);
+    bus.write16(0x8200_11AC, 0x2101);
+    assert_eq!(bus.read16(0x8200_11B4) & 0xF000, 0xF000);
+    assert_ne!(bus.intc1.irq_raw & (1 << 4), 0);
+    bus.write16(0x8200_11B8, 0xF000);
+    assert_eq!(bus.intc1.irq_raw & (1 << 4), 0);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn syst_208mhz_ratio_matches_tim0_32k_tick() {
+    let mut bus = Sc6531eBus::new();
+    bus.timer.syst_cycles_per_ms = 208_000;
+    bus.intc0.write32(0x08, 1 << 4); // enable TIM0 (INTC0 bit 4)
+    bus.write32(0x8100_0000, 32); // 32 ticks @ 32.768 kHz (~0.98 ms)
+    bus.write32(0x8100_000C, 1); // INT_EN
+    bus.write32(0x8100_0008, 0x80); // ENABLE
+
+    let s0 = bus.read32(0x8100_300C);
+    let skip = bus.idle_skip_cycles();
+    assert_eq!(skip, 32 * 6_348); // 203,136 CPU cycles
+    bus.tick(skip);
+    assert_ne!(bus.intc0.irq_raw & (1 << 4), 0, "TIM0 fires after 32 ticks");
+    assert!(
+        bus.read32(0x8100_300C).wrapping_sub(s0) <= 1,
+        "SYST_VALUE must advance ~1 ms (not ~100 ms) per 1 ms TIM0 sleep"
+    );
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn dsp_shm2_3010_handshake_on_aon_reset_release() {
+    let mut bus = Sc6531eBus::new();
+
+    // Before reset release, 0x3010_0320 reads 0 and supports normal R/W.
+    assert_eq!(bus.read8(0x3010_0320), 0);
+    bus.write32(0x3010_0000, 0x1234_5678);
+    assert_eq!(bus.read32(0x3010_0000), 0x1234_5678);
+
+    // AON_APB 0x8B00_1068/2068 bit 26 reset release arms the ready handshake,
+    // which returns 1 on the first poll even if 0x3010_0320 was cleared right after.
+    bus.write32(0x8B00_1068, 1 << 26);
+    bus.write32(0x8B00_2068, 1 << 26);
+    bus.write8(0x3010_0320, 0);
+    assert_eq!(bus.read8(0x3010_0320), 1);
+
+    // Acknowledging by writing 0 clears it cleanly and stays 0 until next release.
+    bus.write8(0x3010_0320, 0);
+    assert_eq!(bus.read8(0x3010_0320), 0);
+
+    // IPC doorbell (0x8B00_0160 bit 13) raises CP_TX_ACK (bit 15 -> INTC0 bit 30)
+    // and replies to vendor HCI 0xFCA1 with the 9-byte Command Complete echoing tx[5..7]
+    // (raising CP_RX_READY bit 14 -> INTC0 bit 29).
+    let hci_cmd = [0x01u8, 0xA1, 0xFC, 0x03, 0x00, 0x00, 0x01];
+    for (i, &b) in hci_cmd.iter().enumerate() {
+        bus.write8(0x3010_0400 + i as u32, b);
+    }
+    bus.write32(0x3010_03FC, hci_cmd.len() as u32);
+    bus.write32(0x8B00_0160, 1 << 13);
+    assert_ne!(bus.read32(0x8B00_0140) & (1 << 15), 0);
+    assert_ne!(bus.intc0.irq_raw & (1 << 30), 0);
+    assert_ne!(bus.read32(0x8B00_0140) & (1 << 14), 0);
+    assert_ne!(bus.intc0.irq_raw & (1 << 29), 0);
+    assert_eq!(bus.read32(0x3010_03F8), 9);
+    let expected_evt = [0x04u8, 0x0E, 0x06, 0x01, 0xA1, 0xFC, 0x00, 0x00, 0x01];
+    let got_evt: Vec<u8> = (0..9).map(|i| bus.read8(0x3010_05F4 + i)).collect();
+    assert_eq!(got_evt, expected_evt);
+
+    // Clear TX_ACK and RX_READY via 0x8B00_0160; ARM_RX_ACK (0x8B00_0160 bit 12) clears RX len.
+    bus.write32(0x8B00_0160, (1 << 15) | (1 << 14));
+    assert_eq!(bus.read32(0x8B00_0140) & ((1 << 15) | (1 << 14)), 0);
+    assert_eq!(bus.intc0.irq_raw & ((1 << 30) | (1 << 29)), 0);
+    bus.write32(0x8B00_0160, 1 << 12);
+    assert_eq!(bus.read32(0x3010_03F8), 0);
+
+    // Standard HCI Reset (0x0C03) gets the 7-byte Command Complete reply.
+    let hci_reset = [0x01u8, 0x03, 0x0C, 0x00];
+    for (i, &b) in hci_reset.iter().enumerate() {
+        bus.write8(0x3010_0400 + i as u32, b);
+    }
+    bus.write32(0x3010_03FC, hci_reset.len() as u32);
+    bus.write32(0x8B00_0160, 1 << 13);
+    assert_eq!(bus.read32(0x3010_03F8), 7);
+    let expected_reset = [0x04u8, 0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00];
+    let got_reset: Vec<u8> = (0..7).map(|i| bus.read8(0x3010_05F4 + i)).collect();
+    assert_eq!(got_reset, expected_reset);
+    bus.write32(0x8B00_0160, (1 << 15) | (1 << 14) | (1 << 12));
+    assert_eq!(bus.read32(0x3010_03F8), 0);
+    assert_eq!(bus.unhandled_count(), 0);
+}

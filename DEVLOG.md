@@ -89,14 +89,69 @@ Goal: cold-boot an unmodified 4 MiB **itel it2163** `flash.bin` from `0x0000_000
 - **`WFI` fast-forward & final MMIO stubs:** Handled `MCR p15, 0, rX, c7, c0, 4` (`idle_skip_cycles()`) in headless mode and added R/W backing for `0x8200_3000..=0x3FFF` and `0x8F00_0000..=0x0FFF`.
 - **Milestone:** **Live ThreadX RTOS** — **`zip_decodes = 735`**, **`unhandled_mmio = 0`**, **`128` real IRQs** (`INTC0 bit 4 TIM0: x101`, `INTC0 bit 21 DSP: x27`), **`WFI: x23,069`**, and SDIO0 `CMD0` card probe!
 
+### 11. PMIC RTC (`0x8200_1180..=0x11B8`) & ARM926EJ-S `WFI` Wake Semantics → Zero Asserts
+- **Symptom:** Trapping `SCI_ASSERT` directly at `0x0000_1CFC` (before it tailed into `0x0000_1A86` / `0x0000_1C2C`) caught the real caller at **`step = 54,708,002`, `LR = 0x0000_A7ED`** (`0x0000_A7CA..0x0000_A7F4`), right after 100 × 20 ms sleeps (`101` `TIM0` ticks).
+- **Root cause:** The firmware's RTC driver wrote time fields to `0x8200_1190..=0x119C` and polled RAM state `0x042C_25F8` bits `[11:8]` waiting for the RTC ISR (`0x0000_A676`, `irq = 66`, `INTC2` bit 2) to clear them via `0x8200_11B4` (`RTC_INT_STS`) and `0x8200_11B8` (`RTC_INT_CLR`). Our `Adi` model didn't latch RTC field-update done bits or assert `ANA_INT_RTC` (bit 2 of `0x8200_1020`) → `INTC1` bit 4 (IRQ 36).
+- **Fix (PMIC RTC):** Implemented `0x8200_1180..=0x11B8` in `src/periph/adi.rs` (default day `0x20D1` = 2023-01-01, `SET` writes update counters and latch bits `[11:8]`, `ALARM` writes latch bits `[15:12]`, `INT_EN`/`INT_STS`/`INT_CLR`, `ANA_INT_RTC` → `INTC1` bit 4) and widened `Sc6531eBus::read16`/`write16` fast paths from `0x8200_1400..=0x23FF` to `0x8200_1000..=0x23FF`.
+- **Follow-up finding (`WFI` with `CPSR.I = 1`):** Once RTC cleared cleanly, MOCOR entered tickless `WFI` at `0x4000_014C` **with `CPSR.I == 1`** (followed by a 256-iteration wake delay at `0x4000_0180..0x4000_018C`) for multi-second `TIM0` sleeps (`LOAD = 0x2CCC` ≈ 350 ms, `LOAD = 0x17F9D` ≈ 3.0 s). Per ARM926EJ-S TRM §2.3.7, `WFI` wakes on any unmasked `INTC` IRQ/FIQ regardless of `CPSR.I/F`. Removed the `CPSR.I` gate in `src/main.rs` and raised `idle_skip_cycles()` cap from `208_000` (1 ms) to `208_000_000` (1 s) in `src/bus/sc6531e.rs`.
+- **Milestone:** **Zero asserts and zero unhandled MMIO across `37.13` simulated seconds** (`cycles = 7,723,467,674` in 150M steps, **`29,448` real IRQs**, **`29,423` WFIs**, **`zip_decodes = 732`**, `unhandled_mmio = 0`).
+
+### 12. Diagnosing the 1 ms `TIM0` Loop (`0x0002_8CEF`) & Locking `SYST_VALUE` to 208 MHz
+- **What `0x0002_8CEF` is doing:** `0x0002_8CBE..0x0002_8CEE` (`Sleep_Enter`) returns from the SRAM `WFI` stub (`0x4000_014C..0x4000_0194`) into the `TIM0` ISR (`0x0000_BB98` → `0x0000_BEE0` → `0x0000_F0F4` `_tx_timer_interrupt` → `0x0005_50AD`).
+- **Root cause (clock skew):** `SYST_VALUE` (`0x8100_300C`) was still ticking at the fast headless default `syst_cycles_per_ms = 2_080` (**100× faster** than `TIM0` at 32.768 kHz). Every 1 ms `TIM0` wake saw `SYST_VALUE` jump ~100 ms, so `0x0002_8D00` stepped `482 ms → 382 ms` and immediately overwrote `TIM0` with `r1 = 1 ms`.
+- **Fix:** In Stage 2 cold-boot (`args.bin.is_none()` in `src/main.rs`), lock `bus.timer.syst_cycles_per_ms = 208_000` (exact 208 MHz 1 kHz ratio matching `TIM0` 32.768 kHz and `TIM2` 26 MHz) on the first `WFI`. Added regression test `syst_208mhz_ratio_matches_tim0_32k_tick`.
+- **Finding:** With `SYST_VALUE` locked to `TIM0`, ThreadX's software timer wheel counts down accurately (1 ms per tick) and wakes up at `t = 18.975 s` for demand-paged `ZIP #734..#736`. However, **0 `0x08xx_xxxx` app pages** run between `t = 7.6 s` and `t = 10.96 s` — the last app thread right after `ZIP #733` (`LR = 0x0807_44F5` at `step = 25,554,429`) blocked forever on **`tx_queue_receive(0x0428_7EB8, TX_WAIT_FOREVER)`** via `0x0001_3B4A`.
+
+### 13. ThreadX RAM X-Ray: `T_P_APP` Deadlocked on `Mutex_Stack` (`0x3010_0320` Secondary DSP SHM)
+- **ThreadX X-ray:** Dumping `0x0428_7EB8` / `0x0428_7EC8` (`"MUTE"` = `TX_MUTEX`, `"Mutex_Hw"` / `"Mutex_Stack"`) and scanning all 55 `TX_THREAD` (`"THRD"`) control blocks revealed that **`T_P_APP` (`0x0408_28A0`)** was the only `MUTEX`-suspended thread in the OS — blocked on **`Mutex_Stack` (`0x0428_7E88`)**, owned by thread **`0x0409_A7FC`**.
+- **Root cause:** `0x0409_A7FC` was running `0x0400_D51E..0x0400_D578`: it copied 272 bytes to a *second* DSP shared-memory window at **`0x3010_0000`**, pulsed `AON_APB` reset bit 26 (`0x8B00_1068` / `0x8B00_2068`), cleared `*(uint8_t*)(0x3010_0320) = 0`, and spun forever in `while (*(uint8_t*)(0x3010_0320) == 0) tx_thread_sleep(1);`. Because `0x3010_0000` wasn't mapped (nor in `is_mmio_space()`), `unhandled_mmio` stayed `0` while `T_P_APP` was deadlocked forever.
+- **Fix:** Added a 64 KiB `shm2` window (`0x3010_0000..=0x3010_FFFF`) to `src/periph/dsp.rs` and wired all access widths (`read8/16/32`, `write8/16/32`) in `src/bus/sc6531e.rs`. Writing bit 26 to `0x8B00_2068` calls `dsp.release_shm2()`, arming the ready byte so the first poll of `0x3010_0320` returns `1` (even after `0x0400_D554` clears it to `0`), and subsequent writes of `0` clear it cleanly. Added regression test `dsp_shm2_3010_handshake_on_aon_reset_release`.
+- **Milestone:** Unblocked `0x0409_A7FC` — **`zip_decodes` jumped from `735` → `748`** (`+13` new demand-paged chunks, unique exception vector hits `525` → `537`), `unhandled_mmio = 0`, **0 asserts** across `44.22 s`.
+
+### 14. Second ThreadX X-Ray: `0x4000_0130`, `0x0827_32FD`, and the `0x8B00_0140` IPC Doorbell
+- **`0x4000_0130..0x4000_0138`:** Simply the 32-iteration pre-`WFI` delay inside `Sleep_Enter()` (`0x4000_0100..0x4000_0194`) when deep sleep (`r0 == 0`) is allowed.
+- **Confirmed `0x3010_0320` worked:** `0x3010_032C` was populated (`0x0000_695F`), `0x3010_0320` was consumed and cleared to `0`, and `0x0409_A7FC` advanced past `0x0400_D571` through `ZIP #734..#746` and acquired `Mutex_Hw` (`0x0428_7EC8`) while still holding `Mutex_Stack` (`0x0428_7E88`).
+- **Exact next wait (`0x0827_32EC..0x0827_331E`):** `0x0409_A7FC` sends a 7-byte IPC command (`[01, A1, FC, 03, 00, 00, 01]`) via `0x0813_21F0 → 0x0400_8E60` into **`SHM2 +0x400` (`0x3010_0400`)**, rings the ARM→CP doorbell **`0x8B00_0140 = 0x2000` (bit 13)**, and loops on `0x0807_522E(1)` (`((uint8_t*)0x042C_6DC0)[1] != 0`), then sends a 4-byte command and loops on `flag[2] != 0`.
+- **IPC ISR mapping (`INTC0` bits 29 & 30):**
+  - `0x0400_9008` (`INTC0` bit **30**): TX-ack ISR, clears `0x8B00_0160` bit 15 (`0x8000`).
+  - `0x0400_902A` (`INTC0` bit **29**): RX-msg ISR, clears `0x8B00_0160` bit 14 (`0x4000`) and reads the CP reply from `SHM2`.
+- **Fix:** Wired `0x8B00_0140` bit 13 (`ARM_TX_DOORBELL`) → bit 15 (`CP_TX_ACK`, `INTC0` bit 30) in `src/periph/dsp.rs` + `src/bus/sc6531e.rs` and extended `dsp_shm2_3010_handshake_on_aon_reset_release`. (The TX-ack alone clears TX-busy; unblocking `0x042C_6DC0[1]`/`[2]` requires modeling the CP/DSP2 RX reply payload over `INTC0` bit 29.)
+
 ---
 
 ## Current Frontier
-At **`step = 55,241,717` (`cycles = 99,977,393`)**, after 101 `TIM0` OS ticks and 735 LZMA decodes, `flash.bin` reaches `0x0000_1C2C`:
-- `PC = 0x0000_1C2C`, `LR = 0x0000_78B3`, `SP = 0x0407_EDF0` (`[SP+0x10] = 0x0000_1AC5`)
-- `r0 = 0x0000_0008`, `r1 = 0x8B00_0140`, `r2 = 0x8100_3000`, `r3 = 0x8000_00D3`
-- `CPSR = 0x2000_00F3`, `T = 1`, `MMU = 1`, `V = 0`
-- Framebuffer: red-and-white **itel** boot logo (`20,480 / 20,480` non-black, `77` unique colors)
-- Minor non-fatal SDIO0 logs: `off=0x040`, `off=0x048`, and `CMD0` (`card=false`).
+At **`step = 150,000,000` (`cycles = 9,197,032,203`, `t = 44.22 s`)** with **zero asserts and zero unhandled MMIO**:
+- `PC = 0x0002_89F0`, `CPSR = 0x2000_00F3`, `T = 1`, `MMU = 1`, `V = 0`
+- `zip_decodes = 748`, `unhandled_mmio = 0`, `537` unique exception vector hits
+- IRQs fired (`36,659` total): `INTC0 bit 4` (`TIM0`) `x36,630`, `INTC1 bit 4` (`PMIC RTC`) `x2`, `INTC0 bit 21` (`DSP`) `x26` + `x1` via `0x0000_EDB8`
+- `WFI`: `x36,634`
+- Framebuffer: red-and-white **itel** boot logo (`20,480 / 20,480` non-black, `77` unique colors; `0x040D_3300`).
 
-Next step: trap `SCI_ASSERT` (`0x0000_1CFC`) directly on entry before it tails into `0x0000_1A86` / `0x0000_1C2C` to identify the exact ThreadX task assertion and advance past the boot logo to the MOCOR home screen.
+Next step: inspect the CP→ARM RX packet parser behind `0x0400_902A` (`INTC0` bit 29) and the callers of `0x0807_5254(1|2, 1)` to model the minimal exact IPC reply for `[01, A1, FC, 03, 00, 00, 01]`, releasing `Mutex_Stack` and `T_P_APP`.
+
+### 15. BT/CP2 SHM2 Doorbell Routing (`0x8B00_0160`) & HCI Command Complete Reply
+Disassembling the SHM2 TX sender (`0x0400_8E90..0x0400_8F00`) and both IPC ISRs (`0x0400_9008` TX-ack, `0x0400_902A` RX-ready) revealed the exact SC6531E IPC doorbell contract:
+- `0x3010_0400` (`OFF_SHM2_TX_BUF`), length `0x3010_03FC` (`OFF_SHM2_TX_LEN`): ARM→BT/CP2 HCI Command (`[01, A1, FC, 03, 00, 00, 01]`).
+- `0x3010_05F4` (`OFF_SHM2_RX_BUF`), length `0x3010_03F8` (`OFF_SHM2_RX_LEN`): BT/CP2→ARM HCI Event.
+- **`0x8B00_0160`** (`+0x20`) serves as **both** the W1C clear register (bits 2/3, 14 `CP_RX_READY`, 15 `CP_TX_ACK`) **and** the ARM→CP doorbell register (bit 12 `ARM_RX_ACK`, bit 13 `ARM_TX_DOORBELL`). Initially routing bits 12/13 only on `0x8B00_0140` silently dropped the firmware's `orrs r0, #(1 << 13); str r0, [r1, #0x20]` write at `0x0400_8EFE`.
+- **Fix (`src/periph/dsp.rs`):** `Dsp::write_int_clr` now clears only non-doorbell status bits and dispatches bits 12/13 to `write_int_set`. On bit 13, it asserts bit 15 (`CP_TX_ACK` → `INTC0` bit 30), posts a standard HCI Command Complete `[04, 0E, 04, 01, op_lo, op_hi, 00]` to `0x3010_05F4` (len `7` at `0x3010_03F8`), and asserts bit 14 (`CP_RX_READY` → `INTC0` bit 29). On bit 12 (`ARM_RX_ACK`), it clears `0x3010_03F8 = 0`.
+- **Verification:** The `0xFCA1` HCI Command Complete round-trip completed end-to-end (`step=25,636,660` TX doorbell `0xC000` → `step=25,637,260` `ISR_TX` `0x0400_9014` → `step=25,638,136` `ISR_RX` `0x0400_9036` → `step=25,644,232` `ARM_RX_ACK` `0x0400_8E4A`, `rx_len: 7→0`). `dsp_shm2_3010_handshake_on_aon_reset_release` updated to exercise `0x8B00_0160`; **`65/65` tests pass**, `0` warnings.
+- **New Frontier (`--steps 150000000`):** `PC = 0x0002_88F0`, `cycles = 9,210,132,575` (`t = 44.28 s`), `CPSR = 0x0000_00F3`, `zip_decodes = 750` (+2), `unhandled_mmio = 0`, `36,726` IRQs (`TIM0`: `x36,695`, `DSP`: `x26` + `x1`, `IPC/RTC`: `x3` + `x1`), `WFI`: `x36,700`. Framebuffer remains the `128×160` itel boot logo (`20,480 / 20,480` non-black, `77` unique colors). `0x0409_A7FC` (`runs=3475`, `state=4` SLEEP, still holding `Mutex_Stack` `0x0428_7E88` with `T_P_APP` at `runs=19` waiting) sits in demand-paged BT init with return address `0x0827_32FD` on its stack (`sp=0x0409_CBD8`).
+- **Next step:** Disassemble `0x0827_32FD` (the BT init routine calling `0xFCA1`) to see why `0x0409_A7FC` slept instead of advancing to the 4-byte follow-up command (`0x0827_330A`) and releasing `Mutex_Stack`.
+
+### 16. Exact HCI Event Hex Strings (`0x0400_90B0..0x0400_90E8`), `Mutex_Stack` Released & `zip_decodes = 1,394`
+Disassembling `0x0827_32A0..0x0827_3354`, `0x0807_522E`/`0x0807_5254`, and the SHM2 RX consumer (`0x0400_8D80..0x0400_8E4C`) revealed why the generic 7-byte reply `[04, 0E, 04, 01, A1, FC, 00]` was ignored:
+- `0x0807_522E`/`0x0807_5254` are **byte** getters/setters on `0x042C_6DC0[0..3]` (not `u32` words).
+- The RX consumer hex-formats the first 14 incoming bytes with `"%02x"` (`0x0400_90E8`) and compares them with `strncmp` against three literal strings:
+  - Flag 1 (`0x0400_90B0`): `"040e0601a1fc000001"` — 9-byte `0xFCA1` Command Complete echoing `tx[5..7]` (`[0x00, 0x01]`)
+  - Flag 2 (`0x0400_90D8`): `"040e0401030c00"` — 7-byte standard HCI Reset (`0x0C03`) Command Complete
+  - Flag 3 (`0x0400_90C4`): `"040e0601a1fc000000"` — 9-byte `0xFCA1` Command Complete echoing `[0x00, 0x00]`
+- **Fix (`src/periph/dsp.rs`):** For opcode `0xFCA1` with `tx_len >= 7`, return the 9-byte `[0x04, 0x0E, 0x06, 0x01, 0xA1, 0xFC, 0x00, tx[5], tx[6]]` reply; keep the 7-byte Command Complete reply for all other HCI opcodes (including `0x0C03`). Updated `dsp_shm2_3010_handshake_on_aon_reset_release` (`65/65` tests pass, 0 warnings).
+- **Result:** Massive Stage 2 breakthrough!
+  - `0x042C_6DC0[0..4]` became `[0, 1, 1, 0]`, followed by a full BT init command stream (`0xFCA1`, `0x0C03`, `0x1005`, `0x0C33`, `0x0C18`, `0x0C17`, `0x0C01`, `0x0C44`, `0x0C45`, `0x0C24`, `0x080F`, `0x0C1A`, ...).
+  - **`Mutex_Stack` (`0x0428_7E88`) released (`own_cnt = 0`).**
+  - **`T_P_APP` (`0x0408_28A0`) unblocked** (`runs: 19 → 47`, `state: 13 MUTEX → 7 EVFLG`); `0x0409_A7FC` finished BT init (`runs: 3475 → 22`, `state = 5` QUEUE).
+  - **`zip_decodes` jumped `750 → 1,394` (+644 new demand-paged LZMA pages!)**, `1,154` unique exception vector hits, `cycles = 39,355,277,554` (`189.21 s`).
+  - The framebuffer **cleared the itel boot logo** (`0 / 20,480` non-black) before hitting a new `SCI_ASSERT` at **`step = 63,419,460`, `LR = 0x0400_FBA7`**, `SP = 0x0434_C6A0`, `r0 = 0x0002_C4C2`, `r1 = 0x0002_BF20`, `r2 = 0x8100_3000`.
+  - **`80` new unhandled MMIO accesses** appeared (`0x8A00_2xxx`, `0x8900_00xx`).
+- **Next step:** Disassemble `0x0400_FBA7` (trap `--stop-pc 0x00001cfc` at `step=63,419,460`) and identify the `0x8A00_2xxx` and `0x8900_00xx` peripherals.

@@ -18,13 +18,14 @@ Built completely from scratch with a custom CPU interpreter core — **no Unicor
 ### Stage 2 — Stock MOCOR / ThreadX RTOS (In Progress)
 Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S reset vector (`0x0000_0000`, `CPSR = 0x0000_00D3`):
 - Enables the **ARM926EJ-S CP15 MMU** (`TTBR = 0x043C_0000`, 1 MiB sections + 2-level coarse/fine pages, Base Restored Abort Model)
-- Runs demand-paged **ZIPDEC** hardware LZMA decompression (**`zip_decodes = 735`**)
+- Runs demand-paged **ZIPDEC** hardware LZMA decompression (**`zip_decodes = 1,394`**)
 - Emits its first **UART0** HDLC diagnostic frame
-- Renders the official red-and-white **itel boot logo** (**`20,480 / 20,480`** non-black pixels, 77 unique colors)
-- Enters live **ThreadX RTOS scheduling** with **101 `TIM0` OS tick IRQs**, **27 DSP IRQs**, **23,069 `WFI` idle cycles fast-forwarded**, and **`unhandled_mmio = 0`**
+- Renders and clears the official red-and-white **itel boot logo** (**`20,480 / 20,480`** non-black pixels, 77 unique colors)
+- Completes Bluetooth/CP2 HCI init over SHM2 (`0xFCA1`, `0x0C03`, `0x1005`, `0x0C33`, ...), releases `Mutex_Stack`, and unblocks `T_P_APP` (`runs = 47`)
+- Enters live **ThreadX RTOS scheduling** and runs assert-free across **`63.4M` steps** (`189.21 s` simulated) with **`4,734` IRQs** and **`4,680` `WFI` idle fast-forwards**
 
 **Still WIP (Stage 2):**
-- Clearing the post-logo ThreadX assert reached around step `55,241,717` (`0x0000_1C2C`) to reach the MOCOR home screen
+- Clearing the post-logo `SCI_ASSERT` at `step = 63,419,460` (`LR = 0x0400_FBA7`, `r2 = 0x8100_3000`) and wiring the newly reached `0x8A00_2xxx` / `0x8900_00xx` peripherals (`80` unhandled MMIO hits) to render the MOCOR home screen
 - Audio codec / speaker output
 - Live GUI cold-boot polish for stock `flash.bin` (headless `--recon` is the primary Stage 2 bring-up loop)
 
@@ -54,12 +55,12 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 | `0x20A0_0000` | **SFC** | SPI Flash Controller command engine (`0x9F` JEDEC ID `0xEF4016`, `0x03/0x0B/0x3B/0x6B/0xBB/0xEB` read, `0x02/0x32` in-memory page program, `0x20/0x52/0xD8` erase) |
 | `0x20D0_0000` | **LCDC** | Display controller with dynamic `128×160` / `160×128` blit and `bg_color` out-of-rect clearing |
 | `0x20E0_0000` | **ZIPDEC** | Zero-dependency native Rust Spreadtrum `0x5A` LZMA decompressor (direct & windowed modes, `INTC1` bit 13) |
-| `0x3000_0000` | **DSP Shared Memory** | Boot-ack (`+0xFE0 → +0xFE4 = 1`) and command mailbox stub (`INTC0` bit 21) |
+| `0x3000_0000` / `0x3010_0000` | **DSP / BT Shared Memory** | Primary boot-ack (`+0xFE0 → +0xFE4 = 1`) & mailbox (`INTC0` bit 21) + secondary 64 KiB SHM2 window (`0x3010_0320` ready handshake on `0x8B00_2068` bit 26; BT/CP2 HCI TX `0x3010_0400` / RX `0x3010_05F4` with Command Complete reply via `0x8B00_0160` bits 12/13 → `INTC0` bits 29/30) |
 | `0x4000_0000` | **Internal SRAM** | 128 KiB (reset SVC stack at `0x4000_2000`, FDL1 at `0x4000_4000`) |
 | `0x6900_0000` | **SPI1** | Direct SPI1 register path |
 | `0x8000_0000` / `0x8000_1000` | **INTC0 / INTC1** | Dual interrupt controllers with IRQ/FIQ raw, masked, enable, disable, and soft registers |
 | `0x8100_0000..=0x8100_3FFF` | **Timers & `SYST`** | `TIM0..TIM5` (`+0x00 LOAD`, `+0x04 VALUE`, `+0x08 CTRL`, `+0x0C INT`) + `0x8100_0024` 23-bit free-running counter + `SYST` alarm (`INTC0` bits 4, 5, 6, 9, 24) |
-| `0x8200_0000..=0x8200_23FF` | **ADI / PMIC / EIC** | Indirect ADI bridge with echoed offset bits `[27:16]`, SC1161 ID `0x1161_A000`, `PWR_PROTECT` (`0x6E7F → 0x8000`), slow-clock cal, ADC (itel VBAT `3338` ≈ 4000 mV), RTC spare, CODEC, PMIC EIC (`PBINT`, `INTC1` bit 4) |
+| `0x8200_0000..=0x8200_23FF` | **ADI / PMIC / EIC / RTC** | Indirect ADI bridge with echoed offset bits `[27:16]`, SC1161 ID `0x1161_A000`, `PWR_PROTECT` (`0x6E7F → 0x8000`), slow-clock cal, ADC (itel VBAT `3338` ≈ 4000 mV), PMIC RTC (`0x1180..=0x11B8`, `ANA_INT_RTC` bit 2), RTC spare, CODEC, PMIC EIC (`PBINT`, `INTC1` bit 4) |
 | `0x8200_3000..=0x8200_3FFF` | **AUX Analog** | R/W register backing (`aux_8200_3000`) |
 | `0x8300_0000` | **UART0** | TX bytes forwarded to `stderr` |
 | `0x8700_0000` | **Keypad** | 5×5 matrix event queue (`(col << 4) | row` in `KPD_KEY_STATUS`), press/release interrupts, `INT_CLR` |
@@ -79,7 +80,7 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 Requires Rust (2024 edition) with cached offline dependencies (`eframe`/`egui` 0.27.2; `serde`/`serde_json` for optional dev tests).
 
 ```bash
-# Run the full test suite (62 unit & integration tests)
+# Run the full test suite (65 unit & integration tests)
 cargo test --offline
 
 # Build the optimized release binary

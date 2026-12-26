@@ -5,8 +5,9 @@
 //! - `0x8200_0004`: FIFO status (bit 21 = empty, bit 22 = not full)
 //! - `0x8200_0008`: `RD_CMD` (analog offset relative to `0x8200_1000`)
 //! - `0x8200_000C`: `RD_DATA` (bit 31 = 0 ready, bits 27..16 = echoed offset, bits 15..0 = data)
-//! - `0x8200_1020` / `0x1028`: `ANA_INT_STS` / `ANA_INT_EN` (bit 5 = EIC -> `INTC1` bit 4 / IRQ 36)
+//! - `0x8200_1020` / `0x1028`: `ANA_INT_STS` / `ANA_INT_EN` (bit 2 = RTC, bit 5 = EIC -> `INTC1` bit 4 / IRQ 36)
 //! - `0x8200_1080..=0x10A8`: slow-clock calibration (`CAL_START`, `CAL_N_LO/HI`, `CAL_LO/HI`, `CAL_BUSY`, `CAL_CLR`, `CAL_DONE`)
+//! - `0x8200_1180..=0x11B8`: PMIC RTC (counters, set, alarm, `INT_EN`, `INT_STS`, `INT_CLR`)
 //! - `0x8200_11D0` / `0x11D4`: RTC spare (`0xBB00` = time kept)
 //! - `0x8200_1200..=0x127C`: PMIC EIC (`DATA`, `DMSK`, `IEV`, `IE`, `RIS`, `MIS`, `IC`, `TRIG`, `TIME`)
 //! - `0x8200_1300..=0x135C`: PMIC ADC (`ADC_CTRL`, `ADC_CHANNEL`, `ADC_RESULT`, `ADC_CLR`, `ADC_DONE`)
@@ -24,6 +25,7 @@ pub const PMIC_INTC1_BIT: u32 = 4;
 // Analog offsets relative to ANA_BASE (0x8200_1000).
 pub const ANA_INT_STS: usize = 0x020;
 pub const ANA_INT_EN: usize = 0x028;
+pub const ANA_INT_RTC: u16 = 1 << 2;
 pub const ANA_INT_EIC: u16 = 1 << 5;
 
 pub const ANA_CAL_START: usize = 0x080;
@@ -34,6 +36,14 @@ pub const ANA_CAL_HI: usize = 0x090;
 pub const ANA_CAL_BUSY: usize = 0x094;
 pub const ANA_CAL_CLR: usize = 0x0A4;
 pub const ANA_CAL_DONE: usize = 0x0A8;
+
+// PMIC RTC (`0x8200_1180..=0x11B8`).
+pub const ANA_RTC_COUNT_BASE: usize = 0x180;
+pub const ANA_RTC_SET_BASE: usize = 0x190;
+pub const ANA_RTC_ALARM_BASE: usize = 0x1A0;
+pub const ANA_RTC_INT_EN: usize = 0x1B0;
+pub const ANA_RTC_INT_STS: usize = 0x1B4;
+pub const ANA_RTC_INT_CLR: usize = 0x1B8;
 pub const ANA_RTC_SPARE: usize = 0x1D0;
 pub const ANA_RTC_SPARE_SET: usize = 0x1D4;
 
@@ -80,6 +90,7 @@ pub struct Adi {
     last_rd_data: u32,
     cal_done: u16,
     adc_done: u16,
+    rtc_int_sts: u16,
     eic_inputs: u16,
     eic_latched: u16,
     eic_armed: u16,
@@ -99,6 +110,7 @@ impl Adi {
             last_rd_data: 0,
             cal_done: 0,
             adc_done: 0,
+            rtc_int_sts: 0,
             // Assert power key (PBINT) on cold boot (per nokia105-emu docs/BOOT.md).
             eic_inputs: EIC_PBINT,
             eic_latched: 0,
@@ -113,8 +125,9 @@ impl Adi {
         adi.analog[0..4].copy_from_slice(&id);
         adi.analog[4..6].copy_from_slice(&id[2..4]);
 
-        // RTC spare register: high byte 0xBB marks time as valid.
+        // RTC spare register: high byte 0xBB marks time as valid; default day 2023-01-01 (0x20D1).
         adi.write_analog16(ANA_RTC_SPARE, 0xBB00);
+        adi.write_analog16(ANA_RTC_COUNT_BASE + 0x0C, 0x20D1);
 
         // Default power-on LDO supply registers (from nokia105-emu adi.py).
         for (off, val) in [
@@ -228,12 +241,19 @@ impl Adi {
     }
 
     #[inline]
+    fn rtc_masked(&self) -> u16 {
+        self.rtc_int_sts & self.read_analog16(ANA_RTC_INT_EN)
+    }
+
+    #[inline]
     fn ana_int_sts(&self) -> u16 {
-        let raw = if self.eic_masked() != 0 {
-            ANA_INT_EIC
-        } else {
-            0
-        };
+        let mut raw = 0u16;
+        if self.rtc_masked() != 0 {
+            raw |= ANA_INT_RTC;
+        }
+        if self.eic_masked() != 0 {
+            raw |= ANA_INT_EIC;
+        }
         raw & self.read_analog16(ANA_INT_EN)
     }
 
@@ -270,6 +290,8 @@ impl Adi {
             ANA_CAL_LO => self.cal_ticks() as u16,
             ANA_CAL_HI => (self.cal_ticks() >> 16) as u16,
             ANA_CAL_BUSY => self.read_analog16(ANA_CAL_BUSY) & !1,
+            ANA_RTC_INT_STS => self.rtc_int_sts,
+            ANA_RTC_INT_CLR => 0,
             ANA_EIC_DATA => self.eic_inputs & self.read_analog16(ANA_EIC_DMSK),
             ANA_EIC_RIS => self.eic_latched,
             ANA_EIC_MIS => self.eic_masked(),
@@ -313,6 +335,18 @@ impl Adi {
         match off {
             ANA_CAL_START => self.cal_done |= v16 & 1,
             ANA_CAL_CLR => self.cal_done &= !v16,
+            // RTC time field writes (0x1190/94/98/9C) update counter immediately and latch done bits [11:8].
+            0x190 | 0x194 | 0x198 | 0x19C => {
+                let field = (off - ANA_RTC_SET_BASE) / 4;
+                self.write_analog16(ANA_RTC_COUNT_BASE + field * 4, v16);
+                self.rtc_int_sts |= 1 << (8 + field);
+            }
+            // RTC alarm field writes (0x11A0/A4/A8/AC) latch done bits [15:12].
+            0x1A0 | 0x1A4 | 0x1A8 | 0x1AC => {
+                let field = (off - ANA_RTC_ALARM_BASE) / 4;
+                self.rtc_int_sts |= 1 << (12 + field);
+            }
+            ANA_RTC_INT_CLR => self.rtc_int_sts &= !v16,
             ANA_RTC_SPARE_SET => self.write_analog16(ANA_RTC_SPARE, v16),
             ANA_EIC_DMSK | ANA_EIC_IEV | ANA_EIC_IE => self.update_eic(),
             ANA_EIC_IC => {

@@ -221,10 +221,18 @@ fn main() {
             bus.current_pc = pc;
             let cyc = cpu.step(&mut bus);
             bus.tick(cyc);
-            if cpu.cp15.take_wfi() && !cpu.cpsr.i() && !bus.irq_pending() && !bus.fiq_pending() {
-                let skip = bus.idle_skip_cycles();
-                bus.tick(skip);
-                cpu.cycles = cpu.cycles.wrapping_add(skip as u64);
+            // ARM926EJ-S WFI (MCR p15, 0, rX, c7, c0, 4) wakes on any unmasked INTC IRQ/FIQ
+            // regardless of CPSR.I/F (TRM §2.3.7; ThreadX enters WFI at 0x4000_014C with I=1).
+            if cpu.cp15.take_wfi() {
+                if args.bin.is_none() && bus.timer.syst_cycles_per_ms != 208_000 {
+                    // Lock Stage 2 SYST_VALUE (1 kHz) to real 208 MHz clock ratio once RTOS idles.
+                    bus.timer.syst_cycles_per_ms = 208_000;
+                }
+                if !bus.irq_pending() && !bus.fiq_pending() {
+                    let skip = bus.idle_skip_cycles();
+                    bus.tick(skip);
+                    cpu.cycles = cpu.cycles.wrapping_add(skip as u64);
+                }
             }
             executed += 1;
             if cpu.halted {

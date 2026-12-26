@@ -11,7 +11,7 @@ Read this before modifying `sc6531e-emu`. These rules prevent regressions across
    - Always pass `--offline` to Cargo:
      - `cargo test --offline`
      - `cargo build --offline --release`
-   - Every turn must end with **0 warnings** and **all tests passing** (currently `62/62`: 15 lib, 10 `armv5te`, 36 `sc6531e_bus`, 1 `single_step`).
+   - Every turn must end with **0 warnings** and **all tests passing** (currently `65/65`: 15 lib, 10 `armv5te`, 39 `sc6531e_bus`, 1 `single_step`).
 
 2. **Protect External Files & Read-Only References:**
    - `/mnt/hdd/nokia105-emu` is a **strictly read-only** hardware reference. Never modify it and never copy proprietary assets from it.
@@ -44,16 +44,17 @@ Read this before modifying `sc6531e-emu`. These rules prevent regressions across
 - Do **not** break **ARM926EJ-S Base Restored Abort semantics** in `src/cpu/mod.rs` (restoring `cpsr` and `regs` on `MmuBus` Data Abort is required for demand-paged `LDMIA r1!` instructions).
 - Do **not** assume Nokia 105 calibration constants (e.g., VBAT ADC raw values) match the itel it2163 without checking the firmware's own NV calibration table.
 - Do **not** mutate `SYST_VALUE` inside `read32()`.
+- Do **not** gate ARM926EJ-S `WFI` fast-forward on `CPSR.I == 0` — real ARM926EJ-S wakes from `WFI` (`MCR p15, 0, rX, c7, c0, 4`) on any unmasked `INTC` IRQ/FIQ regardless of `CPSR.I/F`, and ThreadX enters `WFI` at `0x4000_014C` with `I = 1`.
 - Do **not** break `unhandled_mmio_is_deduplicated` (it uses unmapped `0x8E00_0010`).
 
 ---
 
 ## Immediate Next Mission
 
-Stage 2 is currently parked just past the **itel boot logo** inside live ThreadX scheduling:
-- **Latest verified recon (`--steps 150000000`):**
-  - Stops at `PC = 0x0000_1C2C` at `step = 55,241,717` (`cycles = 99,977,393`)
-  - `LR = 0x0000_78B3`, `SP = 0x0407_EDF0` (`[SP+0x10] = 0x0000_1AC5`), `r0 = 0x08`, `r1 = 0x8B00_0140`, `r2 = 0x8100_3000`, `r3 = 0x8000_00D3`
-  - `zip_decodes = 735`, `unhandled_mmio = 0`, `128` IRQs (`INTC0 bit 4 TIM0: x101`, `INTC0 bit 21 DSP: x27`), `WFI: x23,069`
-  - Framebuffer: `128×160` red-and-white **itel** logo (`20,480 / 20,480` non-black, `77` unique colors)
-- **First action:** Run `--flash /home/amorphn/original_firmware_backup/flash.bin --recon --steps 60000000 --stop-pc 0x00001cfc` to trap the exact `SCI_ASSERT` caller before it falls into `0x0000_1A86` / `0x0000_1C2C`, disassemble the caller, identify the missing hardware behavior, fix it cleanly in Rust with regression tests, and push to the **MOCOR home screen**.
+Stage 2 has now **cleared BT/CP2 HCI init**, released **`Mutex_Stack`** (`0x0428_7E88`), unblocked **`T_P_APP`** (`0x0408_28A0`, `runs: 19 → 47`), and torn down the **itel boot logo** (`zip_decodes = 1,394`, +644 new pages):
+- **Latest verified recon (`--steps 150000000 --stop-pc 0x00001cfc`):**
+  - Stopped at `step = 63,419,460`, `PC = 0x0000_1CFC`, `LR = 0x0400_FBA7`, `SP = 0x0434_C6A0`, `r0 = 0x0002_C4C2`, `r1 = 0x0002_BF20`, `r2 = 0x8100_3000`, `CPSR = 0x2000_0033`
+  - `cycles = 39,355,277,554` (`t = 189.21 s`), `zip_decodes = 1,394`, `unhandled_mmio = 80` (`0x8A00_2xxx`, `0x8900_00xx`), `1,154` unique exception vector hits, `WFI = 4,680`
+  - `0x042C_6DC0[0..4] = [0, 1, 1, 0]`, `Mutex_Stack` `own_cnt = 0`, `T_P_APP` `runs = 47` (`state = 7` EVFLG), `0x0409_A7FC` `state = 5` QUEUE
+  - Framebuffer: cleared (`0 / 20,480` non-black) after the itel boot logo
+- **First action:** Disassemble `0x0400_FBA7` (the new `SCI_ASSERT` caller with `r2 = 0x8100_3000`) and identify/wire the `0x8A00_2xxx` and `0x8900_00xx` peripherals.

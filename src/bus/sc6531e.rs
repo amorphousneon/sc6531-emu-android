@@ -4,7 +4,7 @@ use crate::bus::{Bus, mem_map};
 use crate::periph::adi::PMIC_INTC1_BIT;
 use crate::periph::display::LcdcRefresh;
 use crate::periph::sdio::SdioAction;
-use crate::periph::dsp::DSP_IRQ_LINE;
+use crate::periph::dsp::{DSP_IRQ_LINE, IPC_RX_IRQ_LINE, IPC_TX_ACK_IRQ_LINE};
 use crate::periph::eic::DIGITAL_EIC_INTC0_BIT;
 use crate::periph::zip::ZIPDEC_INTC1_BIT;
 use crate::periph::{
@@ -138,6 +138,15 @@ impl Sc6531eBus {
     }
 
     #[inline]
+    fn sync_dsp_irqs(&mut self) {
+        self.intc0.set_irq(DSP_IRQ_LINE, self.dsp.irq_asserted());
+        self.intc0
+            .set_irq(IPC_RX_IRQ_LINE, self.dsp.ipc_rx_irq_asserted());
+        self.intc0
+            .set_irq(IPC_TX_ACK_IRQ_LINE, self.dsp.ipc_tx_ack_irq_asserted());
+    }
+
+    #[inline]
     fn sync_timer_irqs(&mut self) {
         use crate::periph::timer::{
             INTC0_BIT_SYST, INTC0_BIT_TIM0_TIM3, INTC0_BIT_TIM1_TIM4, INTC0_BIT_TIM2,
@@ -156,13 +165,13 @@ impl Sc6531eBus {
             .set_irq(INTC0_BIT_SYST, (bits & (1 << INTC0_BIT_SYST)) != 0);
     }
 
-    /// Bounded cycle fast-forward distance for `WFI` idle when IRQs are unmasked.
+    /// Bounded cycle fast-forward distance for ARM926EJ-S `WFI` idle.
     #[inline]
     pub fn idle_skip_cycles(&self) -> u32 {
         let fallback = self.timer.syst_cycles_per_ms.max(1);
         self.timer
             .cycles_until_next_irq(self.intc0.irq_en)
-            .map(|c| c.min(208_000).max(1))
+            .map(|c| c.min(208_000_000).max(1))
             .unwrap_or(fallback)
     }
 
@@ -203,6 +212,9 @@ impl Sc6531eBus {
             0x20D0_0000..=0x20D0_FFFF => self.display.lcdc.read32(addr - mem_map::LCDC_BASE),
             0x20E0_0000..=0x20E0_0FFF => self.zip.read32(addr - mem_map::ZIPDEC_BASE),
             0x3000_0000..=0x3000_FFFF => self.dsp.read32((addr - mem_map::DSP_SHM_BASE) as usize),
+            0x3010_0000..=0x3010_FFFF => self
+                .dsp
+                .read_shm2_32((addr - crate::periph::dsp::DSP_SHM2_BASE) as usize),
             0x6000_0000..=0x60FF_FFFF => self.display.window_read16(addr) as u32,
             0x6900_0000..=0x6900_0FFF => self.display.spi1_read32(addr - mem_map::SPI1_BASE),
             0x8000_0000..=0x8000_0FFF => self.intc0.read32(addr - mem_map::INTC0_BASE),
@@ -270,6 +282,9 @@ impl Sc6531eBus {
                 self.dsp.write32((addr - mem_map::DSP_SHM_BASE) as usize, val);
                 self.intc0.set_irq(DSP_IRQ_LINE, self.dsp.irq_asserted());
             }
+            0x3010_0000..=0x3010_FFFF => self
+                .dsp
+                .write_shm2_32((addr - crate::periph::dsp::DSP_SHM2_BASE) as usize, val),
             0x6000_0000..=0x60FF_FFFF => self.display.window_write16(addr, val as u16),
             0x6900_0000..=0x6900_0FFF => self.display.spi1_write32(addr - mem_map::SPI1_BASE, val),
             0x8000_0000..=0x8000_0FFF => self.intc0.write32(addr - mem_map::INTC0_BASE, val),
@@ -301,11 +316,20 @@ impl Sc6531eBus {
                 self.intc0
                     .set_irq(DIGITAL_EIC_INTC0_BIT, self.eic.irq_asserted());
             }
+            0x8B00_0140 => {
+                self.dsp.write_int_set(val);
+                self.sync_dsp_irqs();
+            }
             0x8B00_0160 => {
                 self.dsp.write_int_clr(val);
-                self.intc0.set_irq(DSP_IRQ_LINE, self.dsp.irq_asserted());
+                self.sync_dsp_irqs();
             }
-            0x8B00_0000..=0x8B00_FFFF => self.aon_apb.write32(addr - mem_map::AON_APB_BASE, val),
+            0x8B00_0000..=0x8B00_FFFF => {
+                if addr == 0x8B00_2068 && (val & (1 << 26)) != 0 {
+                    self.dsp.release_shm2();
+                }
+                self.aon_apb.write32(addr - mem_map::AON_APB_BASE, val);
+            }
             0x8C00_0000..=0x8C00_0FFF => self.pinmux.write32(addr - mem_map::PINMUX_BASE, val),
             0x8D00_0000..=0x8D00_0FFF => {
                 self.afe_8d00.insert(addr - 0x8D00_0000, val);
@@ -492,6 +516,11 @@ impl Bus for Sc6531eBus {
         if let Some(b) = self.read_ram8(addr) {
             return b;
         }
+        if (0x3010_0000..=0x3010_FFFF).contains(&addr) {
+            return self
+                .dsp
+                .read_shm2_8((addr - crate::periph::dsp::DSP_SHM2_BASE) as usize);
+        }
         let word = self.mmio_read32(addr & !3);
         (word >> ((addr & 3) * 8)) as u8
     }
@@ -504,7 +533,12 @@ impl Bus for Sc6531eBus {
         if (0x3000_0000..=0x3000_FFFF).contains(&addr) {
             return self.dsp.read16((addr - mem_map::DSP_SHM_BASE) as usize);
         }
-        if (0x8200_1400..=0x8200_23FF).contains(&addr) {
+        if (0x3010_0000..=0x3010_FFFF).contains(&addr) {
+            return self
+                .dsp
+                .read_shm2_16((addr - crate::periph::dsp::DSP_SHM2_BASE) as usize);
+        }
+        if (0x8200_1000..=0x8200_23FF).contains(&addr) {
             return self.adi.read16(addr - mem_map::ADI_BASE);
         }
         if (0x6000_0000..=0x60FF_FFFF).contains(&addr) {
@@ -547,6 +581,11 @@ impl Bus for Sc6531eBus {
         if self.write_ram8(addr, val) {
             return;
         }
+        if (0x3010_0000..=0x3010_FFFF).contains(&addr) {
+            self.dsp
+                .write_shm2_8((addr - crate::periph::dsp::DSP_SHM2_BASE) as usize, val);
+            return;
+        }
         if (0x6000_0000..=0x60FF_FFFF).contains(&addr) {
             self.display.window_write8(addr, val);
             return;
@@ -568,11 +607,16 @@ impl Bus for Sc6531eBus {
             self.intc0.set_irq(DSP_IRQ_LINE, self.dsp.irq_asserted());
             return;
         }
+        if (0x3010_0000..=0x3010_FFFF).contains(&addr) {
+            self.dsp
+                .write_shm2_16((addr - crate::periph::dsp::DSP_SHM2_BASE) as usize, val);
+            return;
+        }
         if (0x6000_0000..=0x60FF_FFFF).contains(&addr) {
             self.display.window_write16(addr, val);
             return;
         }
-        if (0x8200_1400..=0x8200_23FF).contains(&addr) {
+        if (0x8200_1000..=0x8200_23FF).contains(&addr) {
             self.adi.write16(addr - mem_map::ADI_BASE, val);
             self.intc1.set_irq(PMIC_INTC1_BIT, self.adi.irq_asserted());
             return;
