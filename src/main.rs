@@ -283,7 +283,7 @@ fn main() {
             }
             println!("Saved framebuffer to {}", out.display());
         }
-    } else if let Err(e) = sc6531e_emu::ui::run(cpu, bus) {
+    } else if let Err(e) = sc6531e_emu::ui::run(cpu, bus, args.bin.is_some()) {
         eprintln!("UI error: {e}");
         process::exit(1);
     }

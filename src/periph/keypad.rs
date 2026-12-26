@@ -9,9 +9,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+pub const REG_INT_EN: u32 = 0x04;
 pub const REG_INT_RAW: u32 = 0x08;
+pub const REG_INT_MASK: u32 = 0x0C;
 pub const REG_INT_CLR: u32 = 0x10;
 pub const REG_KEY_STATUS: u32 = 0x2C;
+/// Keypad interrupt line on `INTC0` (verified from ThreadX IRQ table).
+pub const KEYPAD_INTC0_BIT: u32 = 9;
 
 pub const INT_PRESS_SLOT0: u32 = 1 << 0;
 pub const INT_RELEASE_SLOT0: u32 = 1 << 4;
@@ -107,6 +111,11 @@ impl Keypad {
             .unwrap_or(KEY_STATUS_EMPTY as u8)
     }
 
+    #[inline]
+    pub fn irq_asserted(&self) -> bool {
+        (self.read32(REG_INT_RAW) & self.read32(REG_INT_EN)) != 0
+    }
+
     pub fn read32(&self, offset: u32) -> u32 {
         match offset {
             REG_INT_RAW => match self.active_event {
@@ -114,6 +123,7 @@ impl Keypad {
                 Some((_, false)) => INT_RELEASE_SLOT0,
                 None => 0,
             },
+            REG_INT_MASK => self.read32(REG_INT_RAW) & self.read32(REG_INT_EN),
             REG_KEY_STATUS => match self.active_event {
                 Some((code, _)) => code as u32,
                 None => KEY_STATUS_EMPTY,

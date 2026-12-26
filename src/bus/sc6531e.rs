@@ -134,6 +134,21 @@ impl Sc6531eBus {
         }
     }
 
+    /// Synchronize `Keypad` IRQ status onto `INTC0` bit 9.
+    #[inline]
+    pub fn sync_keypad_irq(&mut self) {
+        self.intc0.set_irq(
+            crate::periph::keypad::KEYPAD_INTC0_BIT,
+            self.keypad.irq_asserted(),
+        );
+    }
+
+    /// Update a keypad matrix key and immediately propagate `INTC0` bit 9.
+    pub fn set_key(&mut self, code: u8, is_down: bool) {
+        self.keypad.set_key(code, is_down);
+        self.sync_keypad_irq();
+    }
+
     /// Advance timed peripherals by `cycles` CPU cycles and sync timer IRQs into `INTC0`.
     #[inline]
     pub fn tick(&mut self, cycles: u32) {
@@ -258,7 +273,18 @@ impl Sc6531eBus {
         match addr {
             0x2000_0000..=0x2000_0FFF => self.smc.write32(addr - mem_map::SMC_BASE, val),
             0x2010_0000..=0x2010_FFFF => {
-                self.dma_regs.insert(addr - 0x2010_0000, val);
+                // On AHB DMA channel pause registers (0x2010_1000 + ch*0x40, polled at
+                // flash.bin 0x0002_5F5C), bit 0 requests pause and bit 16 acknowledges paused.
+                if (0x2010_1000..=0x2010_1FFF).contains(&addr) && (addr & 0x3F) == 0 {
+                    let ack = if (val & 1) != 0 {
+                        val | (1 << 16)
+                    } else {
+                        val & !(1 << 16)
+                    };
+                    self.dma_regs.insert(addr - 0x2010_0000, ack);
+                } else {
+                    self.dma_regs.insert(addr - 0x2010_0000, val);
+                }
             }
             0x2040_0000..=0x2040_0FFF => {
                 self.bus_mon.insert(addr - mem_map::BUS_MON_BASE, val);
@@ -315,7 +341,10 @@ impl Sc6531eBus {
                 eprint!("{}", ch as char);
             }
             0x8300_0004..=0x8300_00FF => {} // UART0 config/status stub
-            0x8700_0000..=0x8700_FFFF => self.keypad.write32(addr - mem_map::KEYPAD_BASE, val),
+            0x8700_0000..=0x8700_FFFF => {
+                self.keypad.write32(addr - mem_map::KEYPAD_BASE, val);
+                self.sync_keypad_irq();
+            }
             0x8800_0000..=0x8800_FFFF => {
                 self.rf_8800.insert(addr - 0x8800_0000, val);
             }
@@ -457,9 +486,17 @@ impl Sc6531eBus {
             .effective_dims(r.disp_w.max(r.width));
         self.display.gc9106.set_dims(fb_w, fb_h);
 
-        // Clear full active panel to bg_color so unused/out-of-rect rows never show stale pixels.
         let total = fb_w * fb_h;
-        self.display.gc9106.framebuffer[..total].fill(r.bg_color);
+        let is_partial_osd1 = !r.layer_enabled
+            && r.osd1.is_some_and(|o| {
+                o.dst_x > 0 || o.dst_y > 0 || o.width < fb_w || o.height < fb_h
+            });
+
+        // Clear full active panel to bg_color unless this is a partial OSD1 overlay refresh
+        // (e.g. a 128×18 status bar), which must preserve existing pixels outside its rect.
+        if !is_partial_osd1 {
+            self.display.gc9106.framebuffer[..total].fill(r.bg_color);
+        }
         if r.layer_enabled {
             for y in 0..r.height {
                 let dy = r.dst_y + y;
@@ -474,6 +511,60 @@ impl Sc6531eBus {
                     let paddr = r.base_addr.wrapping_add(((y * r.pitch + x) * 2) as u32);
                     let px = self.read_ram16(paddr);
                     self.display.gc9106.framebuffer[dy * fb_w + dx] = px;
+                }
+            }
+        }
+        if let Some(osd) = r.osd1 {
+            for y in 0..osd.height {
+                let dy = osd.dst_y + y;
+                if dy >= fb_h {
+                    break;
+                }
+                for x in 0..osd.width {
+                    let dx = osd.dst_x + x;
+                    if dx >= fb_w {
+                        break;
+                    }
+                    let idx = dy * fb_w + dx;
+                    match osd.format {
+                        crate::periph::display::OsdFormat::Rgb565 => {
+                            let paddr = osd
+                                .base_addr
+                                .wrapping_add(((y * osd.pitch + x) * 2) as u32);
+                            self.display.gc9106.framebuffer[idx] = self.read_ram16(paddr);
+                        }
+                        crate::periph::display::OsdFormat::Argb8888 => {
+                            let paddr = osd
+                                .base_addr
+                                .wrapping_add(((y * osd.pitch + x) * 4) as u32);
+                            let argb = self.read_ram32(paddr);
+                            let sa = ((argb >> 24) & 0xFF) * (osd.alpha as u32) / 255;
+                            if sa == 0 {
+                                continue;
+                            }
+                            let sr = (argb >> 16) & 0xFF;
+                            let sg = (argb >> 8) & 0xFF;
+                            let sb = argb & 0xFF;
+                            let (r8, g8, b8) = if sa >= 255 {
+                                (sr, sg, sb)
+                            } else {
+                                let dst = self.display.gc9106.framebuffer[idx];
+                                let dr = (((dst >> 11) & 0x1F) as u32) * 255 / 31;
+                                let dg = (((dst >> 5) & 0x3F) as u32) * 255 / 63;
+                                let db = ((dst & 0x1F) as u32) * 255 / 31;
+                                let inv = 255 - sa;
+                                (
+                                    (sr * sa + dr * inv) / 255,
+                                    (sg * sa + dg * inv) / 255,
+                                    (sb * sa + db * inv) / 255,
+                                )
+                            };
+                            let r5 = ((r8 >> 3) & 0x1F) as u16;
+                            let g6 = ((g8 >> 2) & 0x3F) as u16;
+                            let b5 = ((b8 >> 3) & 0x1F) as u16;
+                            self.display.gc9106.framebuffer[idx] = (r5 << 11) | (g6 << 5) | b5;
+                        }
+                    }
                 }
             }
         }
@@ -505,6 +596,13 @@ impl Sc6531eBus {
         let lo = self.read_ram8(addr).unwrap_or(0) as u16;
         let hi = self.read_ram8(addr.wrapping_add(1)).unwrap_or(0) as u16;
         lo | (hi << 8)
+    }
+
+    #[inline]
+    fn read_ram32(&self, addr: u32) -> u32 {
+        let lo = self.read_ram16(addr) as u32;
+        let hi = self.read_ram16(addr.wrapping_add(2)) as u32;
+        lo | (hi << 16)
     }
 
     #[inline]

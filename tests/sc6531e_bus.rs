@@ -192,7 +192,6 @@ fn smc_psram_id_probe_mode() {
     assert_eq!(bus.unhandled_count(), 0);
 }
 
-
 #[test]
 fn sdio0_cmd6_data_present_sets_xfer_complete() {
     let mut bus = Sc6531eBus::new();
@@ -623,7 +622,6 @@ fn syst_value_debounce_and_pinmux_rw() {
     assert_eq!(bus.unhandled_count(), 0);
 }
 
-
 #[test]
 fn spi1_flush_status_bits_and_lcm_tx_to_gc9106() {
     let mut bus = Sc6531eBus::new();
@@ -704,7 +702,6 @@ fn usb_udc_rw_and_intc_stub() {
 
     assert_eq!(bus.unhandled_count(), 0);
 }
-
 
 #[test]
 fn intc0_irq_enable_dispatch_and_subs_pc_lr_4_return() {
@@ -809,7 +806,6 @@ fn sfc_status_and_zipdec_zero_srclen_windowed_mode() {
     assert_eq!(bus.unhandled_count(), 0);
 }
 
-
 #[test]
 fn pmic_pwr_protect_cal_done_and_adc_handshake() {
     let mut bus = Sc6531eBus::new();
@@ -878,7 +874,6 @@ fn gpio_banks_dmsk_and_bus_monitor_rw() {
     assert_eq!(bus.unhandled_count(), 0);
 }
 
-
 #[test]
 fn dsp_boot_ack_mailbox_and_intc0_irq21() {
     let mut bus = Sc6531eBus::new();
@@ -934,7 +929,6 @@ fn pmic_eic_pbint_mask_trigger_clear_and_intc1_irq36() {
     assert_eq!(bus.unhandled_count(), 0);
 }
 
-
 #[test]
 fn sfc_executes_jedec_id_status_and_nor_read() {
     let mut bus = Sc6531eBus::new();
@@ -984,7 +978,6 @@ fn sfc_executes_jedec_id_status_and_nor_read() {
     assert_eq!(bus.read32(0x20A0_0044), 0x0200_0000, "WEL bit set in SR1");
     assert_eq!(bus.unhandled_count(), 0);
 }
-
 
 #[test]
 fn sfc_page_program_and_sector_erase() {
@@ -1077,7 +1070,6 @@ fn digital_eic_headset_default_high_and_intc0_irq11() {
     assert_eq!(bus.unhandled_count(), 0);
 }
 
-
 #[test]
 fn ahb_dma_regs_rw() {
     let mut bus = Sc6531eBus::new();
@@ -1087,7 +1079,6 @@ fn ahb_dma_regs_rw() {
     assert_eq!(bus.read32(0x2010_2054), 0x0000_0002);
     assert_eq!(bus.unhandled_count(), 0);
 }
-
 
 #[test]
 fn aon_apb_power_domain_274_278_handshake() {
@@ -1099,7 +1090,6 @@ fn aon_apb_power_domain_274_278_handshake() {
     assert_eq!((bus.read32(0x8B00_0278) >> 10) & 0x1F, 0);
     assert_eq!(bus.unhandled_count(), 0);
 }
-
 
 #[test]
 fn rf_8800_ready_and_afe_8d00_rw() {
@@ -1123,7 +1113,6 @@ fn rf_8800_ready_and_afe_8d00_rw() {
     );
     assert_eq!(bus.unhandled_count(), 0);
 }
-
 
 #[test]
 fn timer_and_syst_alarm_irqs_and_wfi_skip() {
@@ -1167,7 +1156,6 @@ fn timer_and_syst_alarm_irqs_and_wfi_skip() {
     assert!(!cpu.cp15.take_wfi());
     assert_eq!(bus.unhandled_count(), 0);
 }
-
 #[test]
 fn aux_8200_30xx_and_sys_8f00_rw() {
     let mut bus = Sc6531eBus::new();
@@ -1184,7 +1172,6 @@ fn aux_8200_30xx_and_sys_8f00_rw() {
     assert_eq!(bus.read32(0x8F00_0018), 0x0000_002D);
     assert_eq!(bus.unhandled_count(), 0);
 }
-
 #[test]
 fn pmic_rtc_set_time_alarm_and_intc1_irq36() {
     let mut bus = Sc6531eBus::new();
@@ -1228,7 +1215,6 @@ fn pmic_rtc_set_time_alarm_and_intc1_irq36() {
     assert_eq!(bus.intc1.irq_raw & (1 << 4), 0);
     assert_eq!(bus.unhandled_count(), 0);
 }
-
 #[test]
 fn syst_208mhz_ratio_matches_tim0_32k_tick() {
     let mut bus = Sc6531eBus::new();
@@ -1249,7 +1235,6 @@ fn syst_208mhz_ratio_matches_tim0_32k_tick() {
     );
     assert_eq!(bus.unhandled_count(), 0);
 }
-
 #[test]
 fn dsp_shm2_3010_handshake_on_aon_reset_release() {
     let mut bus = Sc6531eBus::new();
@@ -1310,7 +1295,6 @@ fn dsp_shm2_3010_handshake_on_aon_reset_release() {
     assert_eq!(bus.read32(0x3010_03F8), 0);
     assert_eq!(bus.unhandled_count(), 0);
 }
-
 #[test]
 fn sim0_8900_and_aux_8a00_2000_rw() {
     let mut bus = Sc6531eBus::new();
@@ -1324,7 +1308,6 @@ fn sim0_8900_and_aux_8a00_2000_rw() {
     assert_eq!(bus.read32(0x8A00_200C), 0x0000_01A0);
     assert_eq!(bus.unhandled_count(), 0);
 }
-
 #[test]
 fn lcdc_frame_end_irq_fires_intc0_bit22_and_clears() {
     let mut bus = Sc6531eBus::new();
@@ -1346,5 +1329,80 @@ fn lcdc_frame_end_irq_fires_intc0_bit22_and_clears() {
     bus.write32(0x20D0_0114, 1);
     assert_eq!(bus.read32(0x20D0_0118), 0);
     assert_eq!(bus.intc0.irq_raw & (1 << 22), 0);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+#[test]
+fn ahb_dma_pause_handshake_2010_1180() {
+    let mut bus = Sc6531eBus::new();
+    for ch_addr in [0x2010_1180u32, 0x2010_11C0, 0x2010_1200] {
+        bus.write32(ch_addr, 1);
+        assert_eq!(bus.read32(ch_addr), (1 << 16) | 1);
+        bus.write32(ch_addr, 0);
+        assert_eq!(bus.read32(ch_addr), 0);
+    }
+    assert_eq!(bus.unhandled_count(), 0);
+}
+#[test]
+fn lcdc_osd1_rgb565_and_argb8888_partial_overlay() {
+    let mut bus = Sc6531eBus::new();
+    // Base full-screen OSD1 RGB565 frame at 0x0402_0000 (solid blue 0x001F).
+    let base_565 = 0x0402_0000u32;
+    for i in 0..(128 * 160) {
+        bus.write16(base_565 + (i as u32) * 2, 0x001F);
+    }
+    bus.write32(0x20D0_0004, (160 << 16) | 128);
+    bus.write32(0x20D0_0020, 0x0000_4250); // IMG0 disabled
+    bus.write32(0x20D0_0050, 0x0000_4254); // OSD1 RGB565
+    bus.write32(0x20D0_0054, base_565 >> 2);
+    bus.write32(0x20D0_005C, (160 << 16) | 128);
+    bus.write32(0x20D0_0060, 128);
+    bus.write32(0x20D0_0064, 0);
+    bus.write32(0x20D0_0068, 0xFF);
+    bus.write32(0x20D0_0000, 1 << 3);
+    assert_eq!(bus.display.gc9106.framebuffer[0], 0x001F);
+    assert_eq!(bus.display.gc9106.framebuffer[128 * 50], 0x001F);
+
+    // Partial 128×18 ARGB8888 overlay at 0x0404_0000:
+    // pixel (0,0) transparent (0x0000_0000) -> keeps blue;
+    // pixel (1,0) opaque red (0xFFFF_0000) -> becomes red (0xF800);
+    // row y=50 (outside overlay) -> preserves blue!
+    let base_argb = 0x0404_0000u32;
+    bus.write32(base_argb, 0x0000_0000);
+    bus.write32(base_argb + 4, 0xFFFF_0000);
+    bus.write32(0x20D0_0050, 0x0000_0030); // OSD1 ARGB8888
+    bus.write32(0x20D0_0054, base_argb >> 2);
+    bus.write32(0x20D0_005C, (18 << 16) | 128);
+    bus.write32(0x20D0_0060, 128);
+    bus.write32(0x20D0_0064, 0);
+    bus.write32(0x20D0_0068, 0xFF);
+    bus.write32(0x20D0_0000, 1 << 3);
+    assert_eq!(bus.display.gc9106.framebuffer[0], 0x001F);
+    assert_eq!(bus.display.gc9106.framebuffer[1], 0xF800);
+    assert_eq!(bus.display.gc9106.framebuffer[128 * 50], 0x001F);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn keypad_irq_asserts_intc0_bit9_and_clears() {
+    let mut bus = Sc6531eBus::new();
+    // Enable keypad press+release interrupts (bits 0 and 4).
+    bus.write32(0x8700_0004, (1 << 0) | (1 << 4));
+    assert_eq!(bus.intc0.irq_raw & (1 << 9), 0);
+
+    // Press -> raises KPD_INT_RAW/MASK and INTC0 bit 9.
+    bus.set_key(0x11, true);
+    assert_ne!(bus.read32(0x8700_000C) & (1 << 0), 0);
+    assert_ne!(bus.intc0.irq_raw & (1 << 9), 0);
+
+    // Release queues behind press; clearing press advances to release (still asserting IRQ 9).
+    bus.set_key(0x11, false);
+    bus.write32(0x8700_0010, 1 << 0);
+    assert_ne!(bus.read32(0x8700_000C) & (1 << 4), 0);
+    assert_ne!(bus.intc0.irq_raw & (1 << 9), 0);
+
+    // Clearing release empties queue and deasserts INTC0 bit 9.
+    bus.write32(0x8700_0010, 1 << 4);
+    assert_eq!(bus.read32(0x8700_000C), 0);
+    assert_eq!(bus.intc0.irq_raw & (1 << 9), 0);
     assert_eq!(bus.unhandled_count(), 0);
 }

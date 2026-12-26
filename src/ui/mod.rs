@@ -3,7 +3,7 @@
 //! selectable key sensitivity (`Normal` / `Slow (Menu)` / `Tap Only`), and a
 //! live MIPS/FPS HUD.
 
-use crate::bus::Sc6531eBus;
+use crate::bus::{Bus, Sc6531eBus};
 use crate::cpu::Cpu;
 use crate::periph::{FB_HEIGHT, FB_WIDTH, Keypad, PanelLayout, key_code};
 use eframe::egui;
@@ -321,6 +321,7 @@ pub struct EmulatorApp {
     key_rot: KeyRotation,
     last_dpad_orient: Orientation,
     last_dims: (usize, usize),
+    realtime_syst: bool,
     sensitivity: KeySensitivity,
     key_filter: KeyFilter,
     last_stat_time: Instant,
@@ -331,9 +332,15 @@ pub struct EmulatorApp {
 }
 
 impl EmulatorApp {
-    pub fn new(cpu: Cpu, mut bus: Sc6531eBus) -> Self {
-        // Drive SYST_VALUE (0x8100_300C) from real wall-clock time in live GUI mode.
-        bus.timer.set_realtime_syst(true);
+    pub fn new(cpu: Cpu, bus: Sc6531eBus) -> Self {
+        Self::with_syst_mode(cpu, bus, true)
+    }
+
+    pub fn with_syst_mode(cpu: Cpu, mut bus: Sc6531eBus, realtime_syst: bool) -> Self {
+        // Stage 1 (--bin) drives SYST_VALUE from real wall-clock time so fpmenu/fpdoom
+        // key-repeat delays match hardware. Stage 2 (--flash only) keeps cycle-driven
+        // SYST_VALUE locked to TIM0 (208 MHz) across WFI fast-forwards, matching --recon.
+        bus.timer.set_realtime_syst(realtime_syst);
         Self {
             cpu,
             bus,
@@ -346,6 +353,7 @@ impl EmulatorApp {
             key_rot: KeyRotation::Auto,
             last_dpad_orient: Orientation::Deg0,
             last_dims: (FB_WIDTH, FB_HEIGHT),
+            realtime_syst,
             sensitivity: KeySensitivity::Normal,
             key_filter: KeyFilter::new(),
             last_stat_time: Instant::now(),
@@ -434,6 +442,7 @@ impl EmulatorApp {
                 self.key_filter
                     .update(&mut self.bus.keypad, code, inp.key_down(key), mode, now);
             }
+            self.bus.sync_keypad_irq();
         });
     }
 }
@@ -445,12 +454,24 @@ impl eframe::App for EmulatorApp {
         if !self.paused && !self.cpu.halted {
             let start = Instant::now();
             while start.elapsed() < FRAME_BUDGET && !self.cpu.halted {
-                // Sync wall-clock SYST_VALUE between chunks so double-read debounce holds.
-                self.bus.timer.sync_realtime();
+                // Sync wall-clock SYST_VALUE only in Stage 1 realtime mode.
+                if self.realtime_syst {
+                    self.bus.timer.sync_realtime();
+                }
                 for _ in 0..STEP_CHUNK {
                     self.bus.current_pc = self.cpu.pc();
                     let cyc = self.cpu.step(&mut self.bus);
                     self.bus.tick(cyc);
+                    if self.cpu.cp15.take_wfi() {
+                        if !self.realtime_syst && self.bus.timer.syst_cycles_per_ms != 208_000 {
+                            self.bus.timer.syst_cycles_per_ms = 208_000;
+                        }
+                        if !self.bus.irq_pending() && !self.bus.fiq_pending() {
+                            let skip = self.bus.idle_skip_cycles();
+                            self.bus.tick(skip);
+                            self.cpu.cycles = self.cpu.cycles.wrapping_add(skip as u64);
+                        }
+                    }
                     if self.cpu.halted {
                         break;
                     }
@@ -554,7 +575,7 @@ impl eframe::App for EmulatorApp {
     }
 }
 
-pub fn run(cpu: Cpu, bus: Sc6531eBus) -> eframe::Result<()> {
+pub fn run(cpu: Cpu, bus: Sc6531eBus, realtime_syst: bool) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([
@@ -567,6 +588,6 @@ pub fn run(cpu: Cpu, bus: Sc6531eBus) -> eframe::Result<()> {
     eframe::run_native(
         "sc6531e-emu",
         options,
-        Box::new(|_cc| Box::new(EmulatorApp::new(cpu, bus))),
+        Box::new(move |_cc| Box::new(EmulatorApp::with_syst_mode(cpu, bus, realtime_syst))),
     )
 }

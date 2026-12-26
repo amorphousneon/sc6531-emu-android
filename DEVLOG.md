@@ -171,3 +171,52 @@ Disassembling `0x0827_32A0..0x0827_3354`, `0x0807_522E`/`0x0807_5254`, and the S
   - Rendered the full colorful **itel it2163 boot animation** (captured as `mocor_lcdirq_02.png` `1,891` px / `81` colors → `mocor_lcdirq_04.png` `13,698` px / `266` colors → **`mocor_lcdirq_06.png` `20,480 / 20,480` non-black px / `310` unique colors** — red, yellow, blue, cyan, green, orange, slate diamonds!).
   - `T_P_APP` surged from `runs = 47` to **`runs = 155`**.
 - **New frontier:** By `step = 150M` (`t = 14.44 s`), the CPU spends ~23.5M iterations in a tight Thumb loop at `PC = 0x0002_5F5C..0x0002_5F60` (`CPSR = 0x0000_00B3`, `T = 1`, zero asserts). Next step: disassemble `0x0002_5F5C` and run a longer step budget (or GUI run!) past the animation into the MOCOR home screen.
+
+### 19. AHB DMA Channel Pause Handshake (`0x2010_1000..=0x2010_1FC0`) & `zip_decodes = 2,174`
+- **Root cause:** Disassembling `0x0002_5F56..0x0002_5F60` showed a hardware pause/ack poll (`[r4, #0] |= 1; while (!([r4, #0] & (1 << 16))) {}`). Tracing `r4` revealed `0x2010_1180`, then `0x2010_11C0` — the **SC6531E AHB DMA channel pause registers** (`0x2010_1000 + ch * 0x40`).
+- **Fix (`src/bus/sc6531e.rs`):** For writes in `0x2010_1000..=0x2010_1FFF` where `(addr & 0x3F) == 0`, mirror bit `0` (pause request) to bit `16` (paused ack). Added regression test `ahb_dma_pause_handshake_2010_1180` covering `0x2010_1180`, `0x2010_11C0`, and `0x2010_1200` (**`68/68` tests pass**, `0` warnings).
+- **Verified recon (`--steps 250000000 --stop-pc 0x00001cfc`):**
+  - `0x0002_5F5C` completely cleared!
+  - **`zip_decodes = 2,174` (+526 new demand-paged pages!)**, **`unhandled_mmio = 0`**, `1,770` unique exception vector hits, `WFI = 636`, **`735` IRQs** (`TIM0`: `x550`, **`LCDC`: `x104`**, `DSP`: `x26` + `x1`, `0x0005_513C`: `x24`, `0x4000_0014`: `x18`, ...).
+  - Never hit `0x0000_1CFC` (`SCI_ASSERT`), instead entering the halt/fault tail **`PC = 0x0000_1C2C`** (`x113,985,349`, around `step ≈ 136M`), `cycles = 29,580,618,083` (`t = 142.21 s`), `CPSR = 0x2000_00F3`.
+- **Next step:** Trap `--stop-pc 0x00001c2c` (check `LR`, `SP`, `r0..r3`) and capture the extra 8 `LCDC` frames (`#97..#104`) rendered before `0x0000_1C2C`!
+
+### 20. `LCDC` `OSD1` Status Bar Discovered (SIM1, SIM2 & Battery!) & `0x0000_1C2C` Trace
+- **`LCDC` refreshes `#97..#104` root cause:** On refreshes `#90..#104`, MOCOR **disabled `IMG` layer 0** (`LCDC+0x20 = 0x4250`, bit 0 = 0) and rendered through **`OSD1` (`+0x50`, `+0x54`, `+0x5C`, `+0x60`, `+0x68`)**, which `Lcdc` does not composite yet — that is why our `Gc9106` framebuffer read `0` non-black even though real UI buffers were populated in PSRAM:
+  - Refresh `#97` (`step = 81,452,079`, `t = 13.67 s`): `OSD1` `+0x54 = 0x0103_4CC0` → **`0x040D_3300`** (`128×160`, `20,480 / 20,480` px, `77` colors) + `0x040E_D500` (`20,480 / 20,480` px, `74` colors — crisp **itel** logo).
+  - Refresh `#104` (`step = 82,860,853`, `t = 13.68 s`): `OSD1` `+0x50 = 0x0000_0030` (ARGB8888/32-bit overlay format), `+0x54 = 0x010A_6C40` → **`0x0429_B100`** (**`128×18` top status bar**, `532 / 2,304` non-black px when read as RGB565). Viewing `osd_r104_0429b100.png` clearly shows **two SIM card icons (SIM1, SIM2), a middle status icon, and the battery icon on the right**!
+- **`0x0000_1C2C` exact caller:** `0x0000_356F` called **`0x0000_1A86`** (power-off/reset) at **`step = 88,094,047` (`t = 140.04 s`)**, `SP = 0x0427_1C80`, `r0 = 0x0427_1C8C`, which then entered `0x0000_1C2C` (`LR = 0x0000_78B3`, `r0 = 8`) at **`step = 136,014,651`** (`t = 140.57 s`).
+- **Next step:** Add `LCDC` **`OSD1` (`+0x50..+0x68`)** compositing (supporting both RGB565 and ARGB8888) in `src/periph/display.rs` + `src/bus/sc6531e.rs`, and inspect `0x0427_1C8C` / `0x0000_3566` to see what triggered the `t = 140.04 s` shutdown.
+
+### 21. Live Composited MOCOR UI (Dual SIM, BT & Green Battery!) + `threadx_os.c:682` Assert
+- **`OSD1` exact format (`LCDC+0x50..+0x68`):**
+  - `+0x50` `ctrl`: `(ctrl & 0x30) == 0x30` selects **ARGB8888** (`0xAARRGGBB`, 4 B/px — e.g. `0x0000_0030` on `#104`); otherwise **RGB565** (2 B/px — e.g. `0x0000_4254` on `#97`).
+  - `+0x54`: base address (`addr >> 2`); `+0x5C`: `(H << 16) | W`; `+0x60`: pitch (px); `+0x64`: `(Y << 16) | X`; `+0x68`: global alpha (`0..255`).
+- **Fix (`src/periph/display.rs`, `src/bus/sc6531e.rs`):** Added `OsdFormat` / `OsdLayer` and ARGB8888 alpha-blended compositing onto `Gc9106`. Partial `OSD1` overlays (such as the `128×18` top status bar) preserve existing pixels outside their rectangle instead of clearing the framebuffer to `bg_color`. Added `lcdc_osd1_rgb565_and_argb8888_partial_overlay` (**`69/69` tests pass**, `0` warnings).
+- **Result — LIVE COMPOSITED MOCOR UI!**
+  - Refresh `#97` (`t = 13.67 s`, `comp_r97.png`): `20,480 / 20,480` non-black, `77` colors — crisp red & white **itel** wallpaper.
+  - Refresh `#104` (`t = 13.68 s`, **`comp_r104.png`**): `20,344 / 20,480` non-black, **`84` colors** — **Dual SIM 1 & SIM 2** (orange `!` = No SIM), blue **`BT`** icon (Bluetooth ON from our SHM2 HCI init!), and **green ~80% battery icon** (from our calibrated `DEFAULT_VBAT_RAW = 3338`) alpha-blended cleanly over the red/white **itel** screen!
+- **`0x0000_356F → 0x0000_1A86` (`t = 140.04 s`) decoded:**
+  - `r0 = 0x0427_1C8C`: **`"ASSERT: Error 0xb,The queue was full"`**
+  - `r1 = 0x0001_20F4`: **`"RTOS/source/src/c/threadx_os.c"`**, `r2 = 682` (`0x2AA`).
+- **Next step:** Inspect which ThreadX message queue overflowed at `t = 140.04 s` (over 2 minutes after `#104` rendered) and why the phone didn't transition from the boot screen with status bar into the idle clock/home screen!
+
+### 22. `Q_P_LAYER1` Overflow Root Cause & Healthy `T_P_APP` / `T_LCD` Verification
+- **Overflowing queue identified:** Scanning all ThreadX `TX_QUEUE` (`0x5155_4555`) control blocks at `t = 140.04 s` (`step = 88,094,047`, `threadx_os.c:682`) pinpointed **`Q_P_LAYER1` (`0x0409_9EE4`, `enq = 40 / cap = 40`, `avail = 0`)**.
+- **Blocked consumer:** **`T_P_LAYER1` (`0x0409_9E28`, the GSM Layer 1 baseband task)** stayed at `runs = 1`, waiting on `EVFLG "T_P_LAYER1"` (`0x0409_9F1C`, `cur_flags = 0`) via `0x0003_AAC1`. At `t = 13.68 s`, `Q_P_LAYER1` already had `enq = 3 / 40`; periodic GSM timers keep posting until all 40 slots overflow at `t = 140.04 s` because the unemulated GSM DSP/TDMA baseband core (`INTC0` bit 21 / `0x3000_xxxx`) never wakes `T_P_LAYER1`.
+- **UI threads are completely healthy:** Right after refresh `#104` (`t = 13.68 s`):
+  - **`T_P_APP` (`0x0408_28A0`)**: `runs = 167`, peacefully idle on its main queue **`"Q_P_APP"` (`0x0408_295C`)**.
+  - **`T_LCD` (`0x0428_6800`)**: `runs = 149`, peacefully idle on **`"LCD TASK SEMAPHORE"` (`0x0428_6798`)**.
+- **Keypad wake sanity check:** Driving `bus.keypad.set_key(0x11, true/false)` + `INTC0` bit 9 woke `T_P_APP` cleanly (`runs: 167 → 217`), confirming MOCOR's main UI loop is live and responsive!
+- **Next step:** Wire `Keypad` → `INTC0` automatically for live Stage 2 GUI interaction (keeping Stage 1 unaffected), and investigate how to transition MOCOR past the boot-completion screen (and/or model minimal GSM DSP TDMA/frame acks to keep `T_P_LAYER1` draining `Q_P_LAYER1`).
+
+### 23. Automatic Keypad → `INTC0` Bit 9 IRQ & GUI `WFI` Fast-Forward
+- **`Keypad` IRQ (`src/periph/keypad.rs`, `src/bus/sc6531e.rs`):** Added `REG_INT_EN` (`+0x04`), `REG_INT_MASK` (`+0x0C` = `raw & en`), `KEYPAD_INTC0_BIT = 9`, `Keypad::irq_asserted()`, `Sc6531eBus::sync_keypad_irq()`, and `Sc6531eBus::set_key()`. Verified live that MOCOR sets `KPD_INT_EN = 0xFFF`. Added regression test `keypad_irq_asserts_intc0_bit9_and_clears` (**`70/70` tests pass**, `0` warnings).
+- **GUI `WFI` fast-forward (`src/ui/mod.rs`):** Added `take_wfi()` clock skip in the `eframe` step loop (matching `--headless`/`--recon`, zero impact on Stage 1) and called `self.bus.sync_keypad_irq()` after polling keyboard input so live GUI cold-booting of `flash.bin` runs smoothly.
+- **Post-`#104` keypress trace:** Injecting `LSOFT` (`0x00`) and `CENTER` (`0x11`) cleanly raised `INTC0` bit 9 (`0x0000_0200`) and woke `T_P_APP` (`runs: 167 → 199 → 217`), with **no new `LCDC` refreshes past `#104`** yet — notably, `KPD_INT_RAW` remained `0x1` across `LSOFT up` and `CENTER down`, pointing straight to `INTC0` bit 9's ISR (`0x0000_BB99`) as the next inspection target!
+- **Next step:** Disassemble `0x0000_BB99` (`INTC0` bit 9 keypad ISR) to see which register/bit clears `KPD_INT_RAW` and why `LSOFT`/`CENTER` did not open the menu or trigger `LCDC` refresh `#105`.
+
+### 24. Fixed GUI vs. `--recon` `SYST_VALUE` Divergence
+- **Root cause:** `EmulatorApp::new()` in `src/ui/mod.rs` unconditionally enabled wall-clock realtime `SYST_VALUE` (`bus.timer.set_realtime_syst(true)`) even for Stage 2 (`--flash` only), overwriting `SYST_VALUE` every 4,096 steps while `TIM0` jumped ahead on `WFI` fast-forwards — and never locked `syst_cycles_per_ms = 208_000` on first `WFI` like `src/main.rs` does. That `SYST` ↔ `TIM0` desync caused non-deterministic flickering / `0 → 25 FPS → 0 FPS` timing across live GUI runs.
+- **Fix (`src/ui/mod.rs`, `src/main.rs`):** Added `realtime_syst: bool` (`args.bin.is_some()`) via `EmulatorApp::with_syst_mode` and `ui::run(cpu, bus, realtime_syst)`. Stage 1 (`--bin`) keeps wall-clock realtime `SYST_VALUE` unchanged; Stage 2 (`--flash` only) keeps cycle-driven `SYST_VALUE` and locks `syst_cycles_per_ms = 208_000` on first `WFI`, matching `--recon` deterministically.
+- **Verified:** `cargo test --offline` **70/70 passed**, `cargo build --offline --release` clean (**0 warnings**).

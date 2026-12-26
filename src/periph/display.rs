@@ -316,6 +316,26 @@ pub struct Lcdc {
     pub last_refresh: Option<LcdcRefresh>,
 }
 
+/// Pixel format for an SC6531E `LCDC` `OSD1` layer (`+0x50`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OsdFormat {
+    Rgb565,
+    Argb8888,
+}
+
+/// Active `OSD1` overlay descriptor (`LCDC+0x50..+0x68`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct OsdLayer {
+    pub format: OsdFormat,
+    pub base_addr: u32,
+    pub width: usize,
+    pub height: usize,
+    pub pitch: usize,
+    pub dst_x: usize,
+    pub dst_y: usize,
+    pub alpha: u8,
+}
+
 /// Active RGB565 layer descriptor returned when LCDC refresh is triggered.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LcdcRefresh {
@@ -329,6 +349,7 @@ pub struct LcdcRefresh {
     pub pitch: usize,
     pub dst_x: usize,
     pub dst_y: usize,
+    pub osd1: Option<OsdLayer>,
 }
 
 #[inline]
@@ -394,6 +415,44 @@ impl Lcdc {
             let disp_h = ((disp_size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
             let bg_color = rgb888_to_rgb565(*self.regs.get(&0x10).unwrap_or(&0));
             let img_ctrl = *self.regs.get(&0x20).unwrap_or(&0);
+            let osd1 = {
+                let osd_ctrl = *self.regs.get(&0x50).unwrap_or(&0);
+                if osd_ctrl != 0
+                    && let Some(&word_addr) = self.regs.get(&0x54)
+                {
+                    let base_addr = word_addr.wrapping_shl(2);
+                    if (0x0400_0000..0x1440_0000).contains(&base_addr) {
+                        let size = *self.regs.get(&0x5C).unwrap_or(&disp_size);
+                        let width = (size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+                        let height = ((size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+                        let pitch_raw = *self.regs.get(&0x60).unwrap_or(&(width as u32)) as usize;
+                        let pitch = if pitch_raw == 0 { width } else { pitch_raw };
+                        let pos = *self.regs.get(&0x64).unwrap_or(&0);
+                        let dst_x = (pos & 0xFFFF) as usize;
+                        let dst_y = ((pos >> 16) & 0xFFFF) as usize;
+                        let alpha = (*self.regs.get(&0x68).unwrap_or(&0xFF) & 0xFF) as u8;
+                        let format = if (osd_ctrl & 0x30) == 0x30 {
+                            OsdFormat::Argb8888
+                        } else {
+                            OsdFormat::Rgb565
+                        };
+                        Some(OsdLayer {
+                            format,
+                            base_addr,
+                            width,
+                            height,
+                            pitch,
+                            dst_x,
+                            dst_y,
+                            alpha,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
             let refresh = if let Some(&word_addr) = self.regs.get(&0x24) {
                 let base_addr = word_addr.wrapping_shl(2);
                 if (0x0400_0000..0x1440_0000).contains(&base_addr) {
@@ -416,6 +475,7 @@ impl Lcdc {
                         pitch,
                         dst_x,
                         dst_y,
+                        osd1,
                     }
                 } else {
                     LcdcRefresh {
@@ -429,6 +489,7 @@ impl Lcdc {
                         pitch: 0,
                         dst_x: 0,
                         dst_y: 0,
+                        osd1,
                     }
                 }
             } else {
@@ -453,6 +514,7 @@ impl Lcdc {
                         pitch: disp_w,
                         dst_x: 0,
                         dst_y: 0,
+                        osd1,
                     }
                 } else {
                     LcdcRefresh {
@@ -466,6 +528,7 @@ impl Lcdc {
                         pitch: 0,
                         dst_x: 0,
                         dst_y: 0,
+                        osd1,
                     }
                 }
             };

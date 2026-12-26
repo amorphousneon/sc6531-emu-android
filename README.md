@@ -18,14 +18,15 @@ Built completely from scratch with a custom CPU interpreter core — **no Unicor
 ### Stage 2 — Stock MOCOR / ThreadX RTOS (In Progress)
 Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S reset vector (`0x0000_0000`, `CPSR = 0x0000_00D3`):
 - Enables the **ARM926EJ-S CP15 MMU** (`TTBR = 0x043C_0000`, 1 MiB sections + 2-level coarse/fine pages, Base Restored Abort Model)
-- Runs demand-paged **ZIPDEC** hardware LZMA decompression (**`zip_decodes = 1,648`**)
+- Runs demand-paged **ZIPDEC** hardware LZMA decompression (**`zip_decodes = 2,174`**)
 - Emits its first **UART0** HDLC diagnostic frame
-- Renders the official **itel boot logo** and full colorful **animated itel boot sequence** (`20,480 / 20,480` non-black pixels, **310 unique colors**) driven by real **`LCDC` frame-end IRQs** (`INTC0` bit 22)
-- Completes Bluetooth/CP2 HCI init over SHM2 (`0xFCA1`, `0x0C03`, `0x1005`, `0x0C33`, ...), releases `Mutex_Stack`, and runs `T_P_APP` (`runs = 155`)
-- Runs **assert-free for 150M steps** (`14.44 s` simulated) with **`620` IRQs** (`TIM0`, `LCDC`, `DSP`, `BT/CP2 IPC`, `PMIC RTC`), **`447` `WFI` idle fast-forwards**, and **`unhandled_mmio = 0`**
+- Renders the official **itel boot logo**, full colorful **animated itel boot sequence** (`310` colors), and alpha-blended **`OSD1` top status bar** (Dual **SIM1/SIM2**, blue **`BT`**, green **battery** icon) driven by real **`LCDC` frame-end IRQs** (`INTC0` bit 22, `104` refreshes)
+- Completes Bluetooth/CP2 HCI init over SHM2 (`0xFCA1`, `0x0C03`, `0x1005`, `0x0C33`, ...), releases `Mutex_Stack`, clears AHB DMA channel pause handshakes (`0x2010_1000..=0x2010_1FC0`), and runs `T_P_APP` (`runs = 155`)
+- Runs assert-free across **`136M+` active steps** (`140 s` simulated) with **`735` IRQs** (`TIM0`, `LCDC`, `DSP`, `BT/CP2 IPC`, `PMIC RTC`), **`636` `WFI` idle fast-forwards**, and **`unhandled_mmio = 0`**
 
 **Still WIP (Stage 2):**
-- Pushing past the boot animation (`PC = 0x0002_5F5C..0x0002_5F60` hot loop at `step = 150M`) to the MOCOR home screen
+- Inspecting MOCOR's keypad ISR (`0x0000_BB99`, `INTC0` bit 9) so injected keypresses clear `KPD_INT_RAW` and open menus past refresh `#104`
+- Draining `Q_P_LAYER1` (`40 / 40` overflow at `t = 140.04 s` because `T_P_LAYER1` waits on unemulated GSM DSP/TDMA baseband interrupts) and advancing into the interactive home screen / clock
 - Audio codec / speaker output
 - Live GUI cold-boot polish for stock `flash.bin` (headless `--recon` is the primary Stage 2 bring-up loop)
 
@@ -47,13 +48,13 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 | `0x0000_0000` (alias `0x1000_0000`) | **NOR Flash (XIP)** | 4 MiB read-only XIP window (first 4 MiB loaded from 16 MiB mirrored dumps); NV writes go through SFC in memory only |
 | `0x0400_0000` (alias `0x1400_0000`) | **External PSRAM** | 4 MiB shared RAM backing both windows |
 | `0x2000_0000` | **SMC** | Static Memory Controller + PSRAM ID probe mode |
-| `0x2010_0000` | **AHB DMA** | R/W register backing (`dma_regs`) |
+| `0x2010_0000` | **AHB DMA** | R/W register backing (`dma_regs`) + channel pause handshake (`0x2010_1000 + ch*0x40`: bit 0 → bit 16 ack) |
 | `0x2040_0000` | **Bus Monitor** | R/W register backing (`bus_mon`) |
 | `0x2050_0000` | **AHB Clocks** | Clock/power gate R/W registers |
 | `0x2070_0000` | **SDIO0** | SDHCI/Spreadtrum SDMA block engine (`CMD0/2/3/6/7/8/9/12/13/16/17/18/24/25/55/ACMD41`) with write-through `--sd` image persistence |
 | `0x2080_0000` / `0x6000_0000` | **SPI1 / LCM** | LCM bus & window routed to **GC9106** (`CASET`, `RASET`, `RAMWR`, `MADCTL`, `RDDID`, `RDID4`) |
 | `0x20A0_0000` | **SFC** | SPI Flash Controller command engine (`0x9F` JEDEC ID `0xEF4016`, `0x03/0x0B/0x3B/0x6B/0xBB/0xEB` read, `0x02/0x32` in-memory page program, `0x20/0x52/0xD8` erase) |
-| `0x20D0_0000` | **LCDC** | Display controller with dynamic `128×160` / `160×128` blit, `bg_color` clearing, and frame-end IRQ (`INTC0` bit 22) |
+| `0x20D0_0000` | **LCDC** | Display controller with `IMG0` (`+0x20`) + `OSD1` (`+0x50..+0x68`, RGB565 & ARGB8888 alpha-blended partial overlays), dynamic `128×160` / `160×128` blit, `bg_color` clearing, and frame-end IRQ (`INTC0` bit 22) |
 | `0x20E0_0000` | **ZIPDEC** | Zero-dependency native Rust Spreadtrum `0x5A` LZMA decompressor (direct & windowed modes, `INTC1` bit 13) |
 | `0x3000_0000` / `0x3010_0000` | **DSP / BT Shared Memory** | Primary boot-ack (`+0xFE0 → +0xFE4 = 1`) & mailbox (`INTC0` bit 21) + secondary 64 KiB SHM2 window (`0x3010_0320` ready handshake on `0x8B00_2068` bit 26; BT/CP2 HCI TX `0x3010_0400` / RX `0x3010_05F4` with Command Complete reply via `0x8B00_0160` bits 12/13 → `INTC0` bits 29/30) |
 | `0x4000_0000` | **Internal SRAM** | 128 KiB (reset SVC stack at `0x4000_2000`, FDL1 at `0x4000_4000`) |
@@ -63,7 +64,7 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 | `0x8200_0000..=0x8200_23FF` | **ADI / PMIC / EIC / RTC** | Indirect ADI bridge with echoed offset bits `[27:16]`, SC1161 ID `0x1161_A000`, `PWR_PROTECT` (`0x6E7F → 0x8000`), slow-clock cal, ADC (itel VBAT `3338` ≈ 4000 mV), PMIC RTC (`0x1180..=0x11B8`, `ANA_INT_RTC` bit 2), RTC spare, CODEC, PMIC EIC (`PBINT`, `INTC1` bit 4) |
 | `0x8200_3000..=0x8200_3FFF` | **AUX Analog** | R/W register backing (`aux_8200_3000`) |
 | `0x8300_0000` | **UART0** | TX bytes forwarded to `stderr` |
-| `0x8700_0000` | **Keypad** | 5×5 matrix event queue (`(col << 4) | row` in `KPD_KEY_STATUS`), press/release interrupts, `INT_CLR` |
+| `0x8700_0000` | **Keypad** | 5×5 matrix event queue (`(col << 4) | row` in `KPD_KEY_STATUS`), `INT_EN`/`INT_MASK`/`INT_CLR`, automatic `INTC0` bit 9 IRQ |
 | `0x8800_0000` | **RF Cal / Control** | R/W backing with ready bits at `0x2038` (bit 0), `0x20CC` (bit 16), `0x20E0` (bits 28 & 24) |
 | `0x8900_0000` | **SIM0** | R/W register backing (`sim0_8900`) |
 | `0x8A00_0000` | **GPIO** | Multi-bank `DATA`/`DMSK`/`DIR`/`IEV`/`IE`/`RIS`/`MIS`/`IC` |
@@ -82,7 +83,7 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 Requires Rust (2024 edition) with cached offline dependencies (`eframe`/`egui` 0.27.2; `serde`/`serde_json` for optional dev tests).
 
 ```bash
-# Run the full test suite (67 unit & integration tests)
+# Run the full test suite (70 unit & integration tests)
 cargo test --offline
 
 # Build the optimized release binary
