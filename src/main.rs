@@ -221,6 +221,11 @@ fn main() {
             bus.current_pc = pc;
             let cyc = cpu.step(&mut bus);
             bus.tick(cyc);
+            if cpu.cp15.take_wfi() && !cpu.cpsr.i() && !bus.irq_pending() && !bus.fiq_pending() {
+                let skip = bus.idle_skip_cycles();
+                bus.tick(skip);
+                cpu.cycles = cpu.cycles.wrapping_add(skip as u64);
+            }
             executed += 1;
             if cpu.halted {
                 break;

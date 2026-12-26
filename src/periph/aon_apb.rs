@@ -28,16 +28,28 @@ impl AonApb {
     }
 
     pub fn write32(&mut self, offset: u32, val: u32) {
-        if (0x1000..0x2000).contains(&offset) {
-            let base_off = offset - 0x1000;
+        let base_off = normalize_offset(offset);
+        let new_val = if (0x1000..0x2000).contains(&offset) {
             let entry = self.regs.entry(base_off).or_insert(0);
             *entry |= val;
+            *entry
         } else if (0x2000..0x3000).contains(&offset) {
-            let base_off = offset - 0x2000;
             let entry = self.regs.entry(base_off).or_insert(0);
             *entry &= !val;
+            *entry
         } else {
             self.regs.insert(offset, val);
+            val
+        };
+        // Power-domain handshake (0x8B00_0274 bit 25 -> 0x8B00_0278 bits [14:10] = 7 when ON, 0 when OFF).
+        if base_off == 0x274 {
+            let sts = self.regs.entry(0x278).or_insert(0);
+            let field = if (new_val & (1 << 25)) != 0 {
+                7 << 10
+            } else {
+                0
+            };
+            *sts = (*sts & !(0x1F << 10)) | field;
         }
     }
 }

@@ -60,12 +60,12 @@ fn aon_timer_advancement_and_countdown() {
     bus.tick(208 * 4);
     assert_eq!(bus.read32(0x8100_0024), 2);
 
-    // Countdown timer exits busy-waits.
+    // Real SC6531E TIM2 layout: +0x40 LOAD, +0x44 VALUE, +0x48 CTRL (bit 7 = enable), +0x4C INT.
     bus.write32(0x8100_0040, 100);
-    bus.write32(0x8100_004C, 0x2); // enable
-    assert_eq!(bus.read32(0x8100_0048), 100);
-    bus.tick(208 * 10);
-    assert!(bus.read32(0x8100_0048) < 100);
+    bus.write32(0x8100_0048, 0x80); // enable (one-shot)
+    assert_eq!(bus.read32(0x8100_0044), 100);
+    bus.tick(8 * 10); // TIM2 runs at 26 MHz (8 CPU cycles/tick)
+    assert_eq!(bus.read32(0x8100_0044), 90);
 }
 
 #[test]
@@ -191,6 +191,7 @@ fn smc_psram_id_probe_mode() {
     assert_eq!(bus.read8(mem_map::PSRAM_BASE + 2), 0xCC);
     assert_eq!(bus.unhandled_count(), 0);
 }
+
 
 #[test]
 fn sdio0_cmd6_data_present_sets_xfer_complete() {
@@ -415,9 +416,9 @@ fn unhandled_mmio_is_deduplicated() {
     let mut bus = Sc6531eBus::new();
     bus.print_unhandled = false;
     bus.current_pc = 0x1400_0040;
-    assert_eq!(bus.read32(0x8F00_0010), 0);
-    assert_eq!(bus.read32(0x8F00_0010), 0); // duplicate (pc, addr, R)
-    bus.write32(0x8F00_0010, 1); // distinct (is_write = true)
+    assert_eq!(bus.read32(0x8E00_0010), 0);
+    assert_eq!(bus.read32(0x8E00_0010), 0); // duplicate (pc, addr, R)
+    bus.write32(0x8E00_0010, 1); // distinct (is_write = true)
     assert_eq!(bus.unhandled_count(), 2);
 }
 
@@ -622,6 +623,7 @@ fn syst_value_debounce_and_pinmux_rw() {
     assert_eq!(bus.unhandled_count(), 0);
 }
 
+
 #[test]
 fn spi1_flush_status_bits_and_lcm_tx_to_gc9106() {
     let mut bus = Sc6531eBus::new();
@@ -702,6 +704,7 @@ fn usb_udc_rw_and_intc_stub() {
 
     assert_eq!(bus.unhandled_count(), 0);
 }
+
 
 #[test]
 fn intc0_irq_enable_dispatch_and_subs_pc_lr_4_return() {
@@ -806,6 +809,7 @@ fn sfc_status_and_zipdec_zero_srclen_windowed_mode() {
     assert_eq!(bus.unhandled_count(), 0);
 }
 
+
 #[test]
 fn pmic_pwr_protect_cal_done_and_adc_handshake() {
     let mut bus = Sc6531eBus::new();
@@ -874,6 +878,7 @@ fn gpio_banks_dmsk_and_bus_monitor_rw() {
     assert_eq!(bus.unhandled_count(), 0);
 }
 
+
 #[test]
 fn dsp_boot_ack_mailbox_and_intc0_irq21() {
     let mut bus = Sc6531eBus::new();
@@ -929,6 +934,7 @@ fn pmic_eic_pbint_mask_trigger_clear_and_intc1_irq36() {
     assert_eq!(bus.unhandled_count(), 0);
 }
 
+
 #[test]
 fn sfc_executes_jedec_id_status_and_nor_read() {
     let mut bus = Sc6531eBus::new();
@@ -978,6 +984,7 @@ fn sfc_executes_jedec_id_status_and_nor_read() {
     assert_eq!(bus.read32(0x20A0_0044), 0x0200_0000, "WEL bit set in SR1");
     assert_eq!(bus.unhandled_count(), 0);
 }
+
 
 #[test]
 fn sfc_page_program_and_sector_erase() {
@@ -1070,6 +1077,7 @@ fn digital_eic_headset_default_high_and_intc0_irq11() {
     assert_eq!(bus.unhandled_count(), 0);
 }
 
+
 #[test]
 fn ahb_dma_regs_rw() {
     let mut bus = Sc6531eBus::new();
@@ -1077,5 +1085,102 @@ fn ahb_dma_regs_rw() {
     bus.write32(0x2010_2054, 0x0000_0002);
     assert_eq!(bus.read32(0x2010_2050), 0x0000_0001);
     assert_eq!(bus.read32(0x2010_2054), 0x0000_0002);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+
+#[test]
+fn aon_apb_power_domain_274_278_handshake() {
+    let mut bus = Sc6531eBus::new();
+    assert_eq!((bus.read32(0x8B00_0278) >> 10) & 0x1F, 0);
+    bus.write32(0x8B00_0274, 1 << 25);
+    assert_eq!((bus.read32(0x8B00_0278) >> 10) & 0x1F, 7);
+    bus.write32(0x8B00_2274, 1 << 25); // CLR alias
+    assert_eq!((bus.read32(0x8B00_0278) >> 10) & 0x1F, 0);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+
+#[test]
+fn rf_8800_ready_and_afe_8d00_rw() {
+    let mut bus = Sc6531eBus::new();
+    bus.write32(0x8D00_0000, 0x0041_8020);
+    assert_eq!(bus.read32(0x8D00_0000), 0x0041_8020);
+    bus.write32(0x8800_2130, 0x0000_6400);
+    bus.write32(0x8800_2134, 0x0000_0030);
+    assert_eq!(bus.read32(0x8800_2130), 0x0000_6400);
+    assert_eq!(bus.read32(0x8800_2134), 0x0000_0030);
+    assert_eq!(
+        bus.read32(0x8800_20E0) & ((1 << 28) | (1 << 24)),
+        (1 << 28) | (1 << 24),
+        "0x8800_20E0 bits 28 and 24 must read ready"
+    );
+    assert_ne!(bus.read32(0x8800_2038) & 1, 0, "0x8800_2038 bit 0 must read ready");
+    assert_ne!(
+        bus.read32(0x8800_20CC) & (1 << 16),
+        0,
+        "0x8800_20CC bit 16 must read ready"
+    );
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+
+#[test]
+fn timer_and_syst_alarm_irqs_and_wfi_skip() {
+    let mut bus = Sc6531eBus::new();
+
+    // TIM2 (26 MHz, INTC0 bit 6): periodic countdown fires INT_RAW/INT_MASK and clears on INT_CLR.
+    bus.intc0.write32(0x08, 1 << 6); // enable INTC0 bit 6
+    bus.write32(0x8100_0040, 50); // LOAD = 50 ticks
+    bus.write32(0x8100_004C, 1); // INT_EN
+    bus.write32(0x8100_0048, 0xC0); // ENABLE | PERIODIC
+    assert_eq!(bus.idle_skip_cycles(), 50 * 8);
+    bus.tick(50 * 8);
+    assert_eq!(bus.read32(0x8100_004C) & 0x06, 0x06, "TIM2 INT_RAW and INT_MASK set");
+    assert_ne!(bus.intc0.irq_raw & (1 << 6), 0, "TIM2 asserts INTC0 bit 6");
+    bus.write32(0x8100_004C, 0x09); // INT_EN | INT_CLR
+    assert_eq!(bus.read32(0x8100_004C) & 0x06, 0);
+    assert_eq!(bus.intc0.irq_raw & (1 << 6), 0);
+    bus.write32(0x8100_0048, 0); // disable TIM2 before testing SYST idle skip
+
+    // SYST alarm (1 kHz, INTC0 bit 24): fires when SYST_VALUE reaches SYST_ALARM, clears on CTRL bit 3.
+    // Note: the earlier 400-cycle TIM2 tick left syst_accum = 400.
+    bus.intc0.write32(0x08, 1 << 24);
+    let now = bus.read32(0x8100_300C);
+    bus.write32(0x8100_3000, now.wrapping_add(5)); // SYST_ALARM
+    bus.write32(0x8100_3008, 1); // ALARM_EN
+    assert_eq!(bus.idle_skip_cycles(), bus.timer.syst_cycles_per_ms * 5 - 400);
+    bus.tick(bus.timer.syst_cycles_per_ms * 4);
+    assert_eq!(bus.intc0.irq_raw & (1 << 24), 0);
+    bus.tick(bus.timer.syst_cycles_per_ms);
+    assert_ne!(bus.intc0.irq_raw & (1 << 24), 0, "SYST alarm asserts INTC0 bit 24");
+    assert_eq!(bus.read32(0x8100_3004), 1);
+    bus.write32(0x8100_3008, 0x09); // ALARM_EN | INT_CLR
+    assert_eq!(bus.intc0.irq_raw & (1 << 24), 0);
+    assert_eq!(bus.read32(0x8100_3004), 0);
+
+    // WFI flag set by MCR p15, 0, r0, c7, c0, 4.
+    let mut cpu = sc6531e_emu::cpu::Cpu::new();
+    assert!(!cpu.cp15.take_wfi());
+    cpu.cp15.write(0, 7, 0, 4, 0);
+    assert!(cpu.cp15.take_wfi());
+    assert!(!cpu.cp15.take_wfi());
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn aux_8200_30xx_and_sys_8f00_rw() {
+    let mut bus = Sc6531eBus::new();
+    bus.write32(0x8200_3000, 0x0000_0001);
+    bus.write32(0x8200_3004, 0x0000_0002);
+    bus.write32(0x8200_3010, 0x0000_9F00);
+    bus.write32(0x8200_3018, 0x0000_0400);
+    assert_eq!(bus.read32(0x8200_3000), 0x0000_0001);
+    assert_eq!(bus.read32(0x8200_3004), 0x0000_0002);
+    assert_eq!(bus.read32(0x8200_3010), 0x0000_9F00);
+    assert_eq!(bus.read32(0x8200_3018), 0x0000_0400);
+
+    bus.write32(0x8F00_0018, 0x0000_002D);
+    assert_eq!(bus.read32(0x8F00_0018), 0x0000_002D);
     assert_eq!(bus.unhandled_count(), 0);
 }

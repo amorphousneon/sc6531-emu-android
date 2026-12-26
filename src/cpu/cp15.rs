@@ -64,6 +64,8 @@ pub struct Cp15 {
     pub context_id: u32,
     /// Direct-mapped 4 KiB TLB (lazily allocated when MMU turns on; zero cost in Stage 1).
     tlb: Option<Box<[TlbEntry; TLB_SIZE]>>,
+    /// Set by `MCR p15, 0, rX, c7, c0, 4` (ARM926EJ-S Wait For Interrupt).
+    pub wfi_pending: bool,
 }
 
 impl Cp15 {
@@ -78,6 +80,7 @@ impl Cp15 {
             fcse_pid: 0,
             context_id: 0,
             tlb: None,
+            wfi_pending: false,
         }
     }
 
@@ -90,7 +93,16 @@ impl Cp15 {
         self.far = 0;
         self.fcse_pid = 0;
         self.context_id = 0;
+        self.wfi_pending = false;
         self.flush_tlb();
+    }
+
+    /// Consume and clear the `WFI` pending flag.
+    #[inline]
+    pub fn take_wfi(&mut self) -> bool {
+        let was = self.wfi_pending;
+        self.wfi_pending = false;
+        was
     }
 
     #[inline]
@@ -155,6 +167,8 @@ impl Cp15 {
             (0, 5, 0, 0) => self.dfsr = val,
             (0, 5, 0, 1) => self.ifsr = val,
             (0, 6, 0, 0) => self.far = val,
+            // ARM926EJ-S Wait For Interrupt (`MCR p15, 0, rX, c7, c0, 4`).
+            (0, 7, 0, 4) => self.wfi_pending = true,
             // Cache maintenance ops (c7) are clean no-ops.
             (0, 7, _, _) => {}
             // TLB invalidate ops (c8): flush TLB.

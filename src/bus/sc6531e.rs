@@ -38,6 +38,10 @@ pub struct Sc6531eBus {
     pub zip: ZipDec,
     bus_mon: HashMap<u32, u32>,
     dma_regs: HashMap<u32, u32>,
+    aux_8200_3000: HashMap<u32, u32>,
+    rf_8800: HashMap<u32, u32>,
+    afe_8d00: HashMap<u32, u32>,
+    sys_8f00: HashMap<u32, u32>,
 
     /// Current instruction PC (set before each `Cpu::step`) for MMIO trace logs.
     pub current_pc: u32,
@@ -79,6 +83,10 @@ impl Sc6531eBus {
             zip: ZipDec::new(),
             bus_mon: HashMap::new(),
             dma_regs: HashMap::new(),
+            aux_8200_3000: HashMap::new(),
+            rf_8800: HashMap::new(),
+            afe_8d00: HashMap::new(),
+            sys_8f00: HashMap::new(),
             current_pc: 0,
             print_unhandled: true,
             unhandled_seen: HashSet::new(),
@@ -122,10 +130,40 @@ impl Sc6531eBus {
         }
     }
 
-    /// Advance timed peripherals by `cycles` CPU cycles.
+    /// Advance timed peripherals by `cycles` CPU cycles and sync timer IRQs into `INTC0`.
     #[inline]
     pub fn tick(&mut self, cycles: u32) {
         self.timer.tick(cycles);
+        self.sync_timer_irqs();
+    }
+
+    #[inline]
+    fn sync_timer_irqs(&mut self) {
+        use crate::periph::timer::{
+            INTC0_BIT_SYST, INTC0_BIT_TIM0_TIM3, INTC0_BIT_TIM1_TIM4, INTC0_BIT_TIM2,
+            INTC0_BIT_TIM5,
+        };
+        let bits = self.timer.intc0_irq_bits();
+        self.intc0
+            .set_irq(INTC0_BIT_TIM0_TIM3, (bits & (1 << INTC0_BIT_TIM0_TIM3)) != 0);
+        self.intc0
+            .set_irq(INTC0_BIT_TIM1_TIM4, (bits & (1 << INTC0_BIT_TIM1_TIM4)) != 0);
+        self.intc0
+            .set_irq(INTC0_BIT_TIM2, (bits & (1 << INTC0_BIT_TIM2)) != 0);
+        self.intc0
+            .set_irq(INTC0_BIT_TIM5, (bits & (1 << INTC0_BIT_TIM5)) != 0);
+        self.intc0
+            .set_irq(INTC0_BIT_SYST, (bits & (1 << INTC0_BIT_SYST)) != 0);
+    }
+
+    /// Bounded cycle fast-forward distance for `WFI` idle when IRQs are unmasked.
+    #[inline]
+    pub fn idle_skip_cycles(&self) -> u32 {
+        let fallback = self.timer.syst_cycles_per_ms.max(1);
+        self.timer
+            .cycles_until_next_irq(self.intc0.irq_en)
+            .map(|c| c.min(208_000).max(1))
+            .unwrap_or(fallback)
     }
 
     /// Number of unique `(pc, addr, is_write)` unhandled MMIO sites recorded.
@@ -171,14 +209,23 @@ impl Sc6531eBus {
             0x8000_1000..=0x8000_1FFF => self.intc1.read32(addr - mem_map::INTC1_BASE),
             0x8100_0000..=0x8100_FFFF => self.timer.read32(addr - mem_map::AON_TIMER_BASE),
             0x8200_0000..=0x8200_23FF => self.adi.read32(addr - mem_map::ADI_BASE),
+            0x8200_3000..=0x8200_3FFF => {
+                *self.aux_8200_3000.get(&(addr - 0x8200_3000)).unwrap_or(&0)
+            }
             0x8300_0000..=0x8300_00FF => 0, // UART0: TX FIFO empty / RX empty
             0x8700_0000..=0x8700_FFFF => self.keypad.read32(addr - mem_map::KEYPAD_BASE),
+            0x8800_2038 => *self.rf_8800.get(&0x2038).unwrap_or(&0) | 1,
+            0x8800_20CC => *self.rf_8800.get(&0x20CC).unwrap_or(&0) | (1 << 16),
+            0x8800_20E0 => *self.rf_8800.get(&0x20E0).unwrap_or(&0) | (1 << 28) | (1 << 24),
+            0x8800_0000..=0x8800_FFFF => *self.rf_8800.get(&(addr - 0x8800_0000)).unwrap_or(&0),
             0x8A00_0000..=0x8A00_0FFF => self.gpio.read32(addr - mem_map::GPIO_BASE),
             0x8A00_1000..=0x8A00_10FF => self.eic.read32(addr - 0x8A00_1000),
             0x8B00_0140 => self.dsp.read_int_sts(),
             0x8B00_0000..=0x8B00_FFFF => self.aon_apb.read32(addr - mem_map::AON_APB_BASE),
             0x8C00_0000..=0x8C00_0FFF => self.pinmux.read32(addr - mem_map::PINMUX_BASE),
+            0x8D00_0000..=0x8D00_0FFF => *self.afe_8d00.get(&(addr - 0x8D00_0000)).unwrap_or(&0),
             0x8D20_0000..=0x8D20_FFFF => self.cga_clks.read32(addr - mem_map::CLK_GEN_BASE),
+            0x8F00_0000..=0x8F00_0FFF => *self.sys_8f00.get(&(addr - 0x8F00_0000)).unwrap_or(&0),
             0x9000_0000..=0x9000_0FFF => self.usb.read32(addr - mem_map::USB_BASE),
             _ => {
                 self.log_unhandled(false, 32, addr, 0);
@@ -227,10 +274,16 @@ impl Sc6531eBus {
             0x6900_0000..=0x6900_0FFF => self.display.spi1_write32(addr - mem_map::SPI1_BASE, val),
             0x8000_0000..=0x8000_0FFF => self.intc0.write32(addr - mem_map::INTC0_BASE, val),
             0x8000_1000..=0x8000_1FFF => self.intc1.write32(addr - mem_map::INTC1_BASE, val),
-            0x8100_0000..=0x8100_FFFF => self.timer.write32(addr - mem_map::AON_TIMER_BASE, val),
+            0x8100_0000..=0x8100_FFFF => {
+                self.timer.write32(addr - mem_map::AON_TIMER_BASE, val);
+                self.sync_timer_irqs();
+            }
             0x8200_0000..=0x8200_23FF => {
                 self.adi.write32(addr - mem_map::ADI_BASE, val);
                 self.intc1.set_irq(PMIC_INTC1_BIT, self.adi.irq_asserted());
+            }
+            0x8200_3000..=0x8200_3FFF => {
+                self.aux_8200_3000.insert(addr - 0x8200_3000, val);
             }
             0x8300_0000 => {
                 // UART0 TX byte -> stderr console output.
@@ -239,6 +292,9 @@ impl Sc6531eBus {
             }
             0x8300_0004..=0x8300_00FF => {} // UART0 config/status stub
             0x8700_0000..=0x8700_FFFF => self.keypad.write32(addr - mem_map::KEYPAD_BASE, val),
+            0x8800_0000..=0x8800_FFFF => {
+                self.rf_8800.insert(addr - 0x8800_0000, val);
+            }
             0x8A00_0000..=0x8A00_0FFF => self.gpio.write32(addr - mem_map::GPIO_BASE, val),
             0x8A00_1000..=0x8A00_10FF => {
                 self.eic.write32(addr - 0x8A00_1000, val);
@@ -251,7 +307,13 @@ impl Sc6531eBus {
             }
             0x8B00_0000..=0x8B00_FFFF => self.aon_apb.write32(addr - mem_map::AON_APB_BASE, val),
             0x8C00_0000..=0x8C00_0FFF => self.pinmux.write32(addr - mem_map::PINMUX_BASE, val),
+            0x8D00_0000..=0x8D00_0FFF => {
+                self.afe_8d00.insert(addr - 0x8D00_0000, val);
+            }
             0x8D20_0000..=0x8D20_FFFF => self.cga_clks.write32(addr - mem_map::CLK_GEN_BASE, val),
+            0x8F00_0000..=0x8F00_0FFF => {
+                self.sys_8f00.insert(addr - 0x8F00_0000, val);
+            }
             0x9000_0000..=0x9000_0FFF => self.usb.write32(addr - mem_map::USB_BASE, val),
             _ => self.log_unhandled(true, 32, addr, val),
         }
