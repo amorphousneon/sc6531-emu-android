@@ -1,13 +1,22 @@
 //! SC6531E Keypad Controller (`0x8700_0000`) with real itel i2163 matrix coordinates.
 //!
-//! Register behavior verified directly against `retris.bin` (`0x14002350..0x1400242E`):
+//! Register behavior verified directly against `retris.bin` (`0x14002350..0x1400242E`)
+//! and stock MOCOR `flash.bin` (`0x0002_7918` ISR + `0x0002_787E` deferred handler):
 //! - `+0x08` (`KPD_INT_RAW_STATUS`): bits `0..=3` = press (slots 0..=3),
 //!   bits `4..=7` = release (slots 0..=3).
-//! - `+0x10` (`KPD_INT_CLR`): write clears pending interrupt and advances the queue.
-//! - `+0x2C` (`KPD_KEY_STATUS`): byte `slot` = `(col << 4) | row` (`row, col` in `0..=7`);
-//!   bit 3 = `1` (`0x08`) marks an empty/invalid slot.
+//! - `+0x10` (`KPD_INT_CLR`): write-1-to-clear latches in `INT_RAW`; it does **not**
+//!   clear `KPD_KEY_STATUS`. MOCOR clears `INT_RAW` in its ISR before reading
+//!   `KPD_KEY_STATUS` to accept the press, and its deferred handler reads the
+//!   latched slot byte again to decode the release.
+//! - `+0x2C` (`KPD_KEY_STATUS`): one byte per slot (`slot 0..=3`); bits `0..=2` =
+//!   row/low coordinate, bits `4..=6` = col/high coordinate. The last code for a
+//!   slot is retained across release and `INT_CLR` (see `keypad.py`). Slot byte 0
+//!   starts at `0x08` (`KEY_STATUS_EMPTY`) until the first key is pressed.
+//!
+//! `KEYPAD_INTC0_BIT = 12` is the real SC6531E keypad interrupt line.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
+use std::collections::VecDeque;
 
 pub const REG_INT_EN: u32 = 0x04;
 pub const REG_INT_RAW: u32 = 0x08;
@@ -59,13 +68,37 @@ pub mod key_code {
     pub const HASH: u8 = rc(4, 1); // 0x23
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Keypad {
     regs: HashMap<u32, u32>,
-    pressed: HashSet<u8>,
-    queue: VecDeque<(u8, bool)>,
-    active_event: Option<(u8, bool)>,
+    /// Currently held key code per hardware slot (`0..=3`).
+    held: [Option<u8>; 4],
+    /// Latched `KPD_KEY_STATUS` byte per slot; retained after release/`INT_CLR`.
+    status: [u8; 4],
+    /// Latched `KPD_INT_RAW_STATUS` bits: `0..=3` press, `4..=7` release.
+    raw: u32,
+    /// Edge events that arrived while their slot's raw bit was already latched
+    /// (consumers that poll slower than the key tap rate). Each entry is
+    /// `(slot, code, is_press)`; re-latched into `raw`/`status` once the
+    /// previous event for that slot is acknowledged via `INT_CLR`. Real
+    /// hardware drains its ISR in microseconds so this window is tiny, but
+    /// Stage 1 `fpmenu`/`fpdoom` poll `sys_event` at frame granularity and
+    /// zero-gap GUI taps would otherwise coalesce (and get lost) in `raw`.
+    pending: VecDeque<(u8, u8, bool)>,
     last_pressed: Option<u8>,
+}
+
+impl Default for Keypad {
+    fn default() -> Self {
+        Self {
+            regs: HashMap::new(),
+            held: [None; 4],
+            status: [KEY_STATUS_EMPTY as u8, 0, 0, 0],
+            raw: 0,
+            pending: VecDeque::new(),
+            last_pressed: None,
+        }
+    }
 }
 
 impl Keypad {
@@ -73,61 +106,71 @@ impl Keypad {
         Self::default()
     }
 
-    /// Update key state; enqueues an edge event only on actual press/release transitions.
-    pub fn set_key(&mut self, code: u8, is_down: bool) {
-        if is_down {
-            if self.pressed.insert(code) {
-                self.last_pressed = Some(code);
-                self.enqueue(code, true);
-            }
-        } else if self.pressed.remove(&code) {
-            if self.pressed.is_empty() {
-                self.last_pressed = None;
-            }
-            self.enqueue(code, false);
+    /// Latch a `(slot, code, is_press)` edge into `raw`/`status`, or queue it
+    /// if that slot's edge bit is already latched and not yet acknowledged.
+    fn latch(&mut self, slot: usize, code: u8, is_press: bool) {
+        let bit = if is_press { 1 << slot } else { 1 << (4 + slot) };
+        if (self.raw & bit) != 0 {
+            self.pending.push_back((slot as u8, code, is_press));
+            return;
+        }
+        self.raw |= bit;
+        if is_press {
+            self.status[slot] = code;
         }
     }
 
-    fn enqueue(&mut self, code: u8, is_press: bool) {
-        if self.active_event.is_none() {
-            self.active_event = Some((code, is_press));
-        } else {
-            self.queue.push_back((code, is_press));
+    /// Update key state; latches a press/release raw bit in the first free slot.
+    pub fn set_key(&mut self, code: u8, is_down: bool) {
+        if is_down {
+            if self.held.iter().any(|s| *s == Some(code)) {
+                return;
+            }
+            if let Some(slot) = self.held.iter().position(|s| s.is_none()) {
+                self.held[slot] = Some(code);
+                self.latch(slot, code, true);
+                self.last_pressed = Some(code);
+            }
+        } else if let Some(slot) = self.held.iter().position(|s| *s == Some(code)) {
+            self.held[slot] = None;
+            // `status[slot]` stays latched (the consumer decodes the key from it);
+            // only the release raw bit is latched here.
+            self.latch(slot, code, false);
+            if self.held.iter().all(|s| s.is_none()) {
+                self.last_pressed = None;
+            }
         }
     }
 
     pub fn clear(&mut self) {
-        self.pressed.clear();
-        self.queue.clear();
-        self.active_event = None;
+        self.held = [None; 4];
+        self.status = [KEY_STATUS_EMPTY as u8, 0, 0, 0];
+        self.raw = 0;
+        self.pending.clear();
         self.last_pressed = None;
     }
 
-    /// Currently held or pending matrix coordinate byte (for HUD display).
+    /// Currently held or last pressed matrix coordinate byte (for HUD display).
     pub fn current_code(&self) -> u8 {
-        self.active_event
-            .map(|(c, _)| c)
+        self.held
+            .iter()
+            .find_map(|s| *s)
             .or(self.last_pressed)
             .unwrap_or(KEY_STATUS_EMPTY as u8)
     }
 
     #[inline]
     pub fn irq_asserted(&self) -> bool {
-        (self.read32(REG_INT_RAW) & self.read32(REG_INT_EN)) != 0
+        (self.raw & self.read32(REG_INT_EN)) != 0
     }
 
     pub fn read32(&self, offset: u32) -> u32 {
         match offset {
-            REG_INT_RAW => match self.active_event {
-                Some((_, true)) => INT_PRESS_SLOT0,
-                Some((_, false)) => INT_RELEASE_SLOT0,
-                None => 0,
-            },
-            REG_INT_MASK => self.read32(REG_INT_RAW) & self.read32(REG_INT_EN),
-            REG_KEY_STATUS => match self.active_event {
-                Some((code, _)) => code as u32,
-                None => KEY_STATUS_EMPTY,
-            },
+            REG_INT_RAW => self.raw,
+            REG_INT_MASK => self.raw & self.read32(REG_INT_EN),
+            REG_KEY_STATUS => {
+                u32::from_le_bytes(self.status)
+            }
             _ => *self.regs.get(&offset).unwrap_or(&0),
         }
     }
@@ -135,8 +178,24 @@ impl Keypad {
     pub fn write32(&mut self, offset: u32, val: u32) {
         match offset {
             REG_INT_CLR => {
-                if val != 0 {
-                    self.active_event = self.queue.pop_front();
+                // Write-1-to-clear only the latched raw status bits, then
+                // re-latch any queued edge events for the acknowledged slots.
+                self.raw &= !val;
+                for slot in 0..4u32 {
+                    let press_acked = (val & (1 << slot)) != 0;
+                    let release_acked = (val & (1 << (4 + slot))) != 0;
+                    if !press_acked && !release_acked {
+                        continue; // this slot's bits were not written 1
+                    }
+                    // Re-latch the oldest queued event for this slot, if any.
+                    if let Some(pos) = self
+                        .pending
+                        .iter()
+                        .position(|&(s, _, _)| s as u32 == slot)
+                    {
+                        let (_, code, is_press) = self.pending.remove(pos).unwrap();
+                        self.latch(slot as usize, code, is_press);
+                    }
                 }
             }
             _ => {

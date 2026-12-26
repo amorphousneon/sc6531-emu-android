@@ -314,7 +314,6 @@ pub struct Lcdc {
     irq_en: u32,
     irq_raw: u32,
     pub last_refresh: Option<LcdcRefresh>,
-    pub has_composited_frame: bool,
 }
 
 /// Pixel format for an SC6531E `LCDC` `OSD1` layer (`+0x50`).
@@ -337,6 +336,27 @@ pub struct OsdLayer {
     pub alpha: u8,
 }
 
+/// Where the composed picture of an LCDC refresh goes (the CAP block, `+0xE0..+0xF0`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// Capture the composed picture into PSRAM (`CAP_CTRL` bit 0 = 1): the panel
+    /// keeps its previous content. MOCOR composes its UI this way.
+    ToMemory {
+        base_addr: u32,
+        rgb565: bool,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        pitch: usize,
+    },
+    /// Stream the composed picture to the panel (`CAP_BASE<<2` = SPI1 TXD or the
+    /// LCM window, `CAP_CTRL` bit 0 = 0) — fpdoom's `lcdc_init` path.
+    ToPanel,
+    /// No usable output target; the panel keeps its previous content.
+    Discard,
+}
+
 /// Active RGB565 layer descriptor returned when LCDC refresh is triggered.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LcdcRefresh {
@@ -351,6 +371,7 @@ pub struct LcdcRefresh {
     pub dst_x: usize,
     pub dst_y: usize,
     pub osd1: Option<OsdLayer>,
+    pub capture: CaptureMode,
 }
 
 #[inline]
@@ -394,7 +415,11 @@ impl Lcdc {
     /// - `+0x30` = `img.pitch` (in pixels).
     /// - `+0x34` = `img.disp_xy` (`x | y << 16`).
     pub fn write32(&mut self, offset: u32, val: u32) -> Option<LcdcRefresh> {
-        self.regs.insert(offset, val);
+        // CTRL bit 3 (START_REFRESH) is self-clearing in hardware; MOCOR's driver
+        // read-modify-writes the other CTRL bits (bits 1/2/4/etc.), so keeping
+        // bit 3 latched here would spuriously re-trigger refreshes with stale layers.
+        let stored = if offset == 0x00 { val & !(1 << 3) } else { val };
+        self.regs.insert(offset, stored);
         match offset {
             0x110 => {
                 self.irq_en = val;
@@ -408,6 +433,43 @@ impl Lcdc {
         }
         if offset == 0x00 && (val & (1 << 3)) != 0 {
             self.irq_raw |= 1;
+            // CAP block (`+0xE0..+0xF0`, fpdoom `lcdc_base_t.cap` / nokia105 `lcd.py`):
+            // bit 0 = 1 captures the composed picture to memory at `base_addr << 2`;
+            // bit 0 = 0 streams it to the panel when `base_addr << 2` is the SPI1 TXD
+            // (or the LCM window); otherwise the panel keeps its previous content.
+            let capture = {
+                let cap_ctrl = *self.regs.get(&0xE0).unwrap_or(&0);
+                let cap_base = *self.regs.get(&0xE4).unwrap_or(&0);
+                let cap_addr = cap_base.wrapping_shl(2);
+                if (cap_ctrl & 1) != 0 && (0x0400_0000..0x1440_0000).contains(&cap_addr) {
+                    // CAP bits [2:1] select the memory format: 2 = RGB565, 0 = RGB888.
+                    // +0xE8 start_xy, +0xEC size_xy, +0xF0 pitch (fpdoom `lcdc_base_t.cap`).
+                    let start = *self.regs.get(&0xE8).unwrap_or(&0);
+                    let size = *self
+                        .regs
+                        .get(&0xEC)
+                        .unwrap_or(&((FB_HEIGHT as u32) << 16 | FB_WIDTH as u32));
+                    let w = (size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+                    let h = ((size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+                    let pitch_raw =
+                        *self.regs.get(&0xF0).unwrap_or(&(w as u32)) as usize;
+                    CaptureMode::ToMemory {
+                        base_addr: cap_addr,
+                        rgb565: (cap_ctrl & 0x6) == 0b100,
+                        x: (start & 0xFFF) as usize,
+                        y: ((start >> 16) & 0xFFF) as usize,
+                        w,
+                        h,
+                        pitch: if pitch_raw == 0 { w } else { pitch_raw },
+                    }
+                } else if cap_addr == crate::bus::mem_map::SPI1_BASE
+                    || (cap_addr & !0xFF_FFFF) == 0x6000_0000
+                {
+                    CaptureMode::ToPanel
+                } else {
+                    CaptureMode::Discard
+                }
+            };
             let disp_size = *self
                 .regs
                 .get(&0x04)
@@ -486,6 +548,7 @@ impl Lcdc {
                         dst_x,
                         dst_y,
                         osd1,
+                        capture,
                     }
                 } else {
                     LcdcRefresh {
@@ -500,6 +563,7 @@ impl Lcdc {
                         dst_x: 0,
                         dst_y: 0,
                         osd1,
+                        capture,
                     }
                 }
             } else {
@@ -525,6 +589,7 @@ impl Lcdc {
                         dst_x: 0,
                         dst_y: 0,
                         osd1,
+                        capture,
                     }
                 } else {
                     LcdcRefresh {
@@ -539,6 +604,7 @@ impl Lcdc {
                         dst_x: 0,
                         dst_y: 0,
                         osd1,
+                        capture,
                     }
                 }
             };

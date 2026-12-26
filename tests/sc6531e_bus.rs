@@ -146,19 +146,26 @@ fn keypad_matrix_press_release_queue_and_clear() {
     assert_eq!(bus.read32(0x8700_002C), 0x11, "CENTER is (row=1, col=1)");
     assert_eq!(bus.read32(0x8700_002C) & 0x08, 0, "bit 3 must be 0 for valid key");
 
-    // Release CENTER while press is still pending -> release queued behind it.
+    // Release CENTER while press is still latched -> both raw bits are held.
     bus.keypad.set_key(key_code::CENTER, false);
-    assert_eq!(bus.read32(0x8700_0008), 1 << 0);
-
-    // Acknowledge press via KPD_INT_CLR (+0x10) -> promotes release event (bit 4).
-    bus.write32(0x8700_0010, 0x0FFF);
-    assert_eq!(bus.read32(0x8700_0008), 1 << 4, "slot 0 RELEASE bit must be set");
+    assert_eq!(
+        bus.read32(0x8700_0008),
+        (1 << 0) | (1 << 4),
+        "press + release raw bits are latched independently"
+    );
+    // MOCOR ISR clears raw bits before checking KEY_STATUS bit 3 and before its
+    // deferred handler decodes the key code, so KEY_STATUS must survive INT_CLR.
     assert_eq!(bus.read32(0x8700_002C), 0x11);
 
-    // Acknowledge release -> queue empty, bit 3 set in KEY_STATUS.
     bus.write32(0x8700_0010, 0x0FFF);
     assert_eq!(bus.read32(0x8700_0008), 0);
-    assert_eq!(bus.read32(0x8700_002C), 0x08);
+    assert_eq!(
+        bus.read32(0x8700_002C),
+        0x11,
+        "KPD_KEY_STATUS latches last slot code across release and INT_CLR"
+    );
+    // Clearing KPD_INT_CLR must not disturb the latched key status.
+    assert_eq!(bus.read32(0x8700_002C) & 0x08, 0);
 
     // Verify (col << 4) | row encoding matches live SC6531E hardware behavior.
     assert_eq!(key_code::UP, 0x10); // row 0, col 1
@@ -280,12 +287,10 @@ fn key_sensitivity_and_realtime_syst_value() {
     flt.update(&mut kpd, key_code::DOWN, true, KeySensitivity::SlowMenu, t0 + Duration::from_millis(200));
     assert_eq!(kpd.read32(0x08), 1 << 0, "press after 180ms cooldown must fire");
 
-    // TapOnly: single key-down enqueues both press and release immediately.
+    // TapOnly: single key-down latches press + release raw bits together (0x11).
     flt.reset(&mut kpd);
     flt.update(&mut kpd, key_code::CENTER, true, KeySensitivity::TapOnly, t0);
-    assert_eq!(kpd.read32(0x08), 1 << 0);
-    kpd.write32(0x10, 0x0FFF);
-    assert_eq!(kpd.read32(0x08), 1 << 4);
+    assert_eq!(kpd.read32(0x08), (1 << 0) | (1 << 4));
     kpd.write32(0x10, 0x0FFF);
     assert_eq!(kpd.read32(0x08), 0);
 
@@ -313,6 +318,9 @@ fn lcdc_clears_out_of_rect_rows_to_bg_color() {
     bus.write32(0x20D0_002C, (100 << 16) | 128);
     bus.write32(0x20D0_0030, 128);
     bus.write32(0x20D0_0034, 0);
+    // CAP block → stream the composed picture to the panel (fpdoom `lcdc_init`).
+    bus.write32(0x20D0_00E0, 0x0000_0020);
+    bus.write32(0x20D0_00E4, mem_map::SPI1_BASE >> 2);
     bus.write32(0x20D0_0000, 0x0B); // refresh!
 
     assert_eq!(bus.display.gc9106.framebuffer[0], 0x07E0);
@@ -343,6 +351,9 @@ fn dynamic_panel_geometry_160x128_unclipped_and_manual_override() {
     bus.write32(0x20D0_002C, (128 << 16) | 160);
     bus.write32(0x20D0_0030, 160);
     bus.write32(0x20D0_0034, 0);
+    // CAP block → stream the composed picture to the panel (fpdoom `lcdc_init`).
+    bus.write32(0x20D0_00E0, 0x0000_0020);
+    bus.write32(0x20D0_00E4, mem_map::SPI1_BASE >> 2);
     bus.write32(0x20D0_0000, 0x0B); // refresh!
 
     let mut rgba = Vec::new();
@@ -1358,14 +1369,18 @@ fn lcdc_osd1_rgb565_and_argb8888_partial_overlay() {
     bus.write32(0x20D0_0060, 128);
     bus.write32(0x20D0_0064, 0);
     bus.write32(0x20D0_0068, 0xFF);
+    // CAP block → stream the composed picture to the panel (fpdoom `lcdc_init`).
+    bus.write32(0x20D0_00E0, 0x0000_0020);
+    bus.write32(0x20D0_00E4, mem_map::SPI1_BASE >> 2);
     bus.write32(0x20D0_0000, 1 << 3);
     assert_eq!(bus.display.gc9106.framebuffer[0], 0x001F);
     assert_eq!(bus.display.gc9106.framebuffer[128 * 50], 0x001F);
 
-    // Partial 128×18 ARGB8888 overlay at 0x0404_0000:
-    // pixel (0,0) transparent (0x0000_0000) -> keeps blue;
-    // pixel (1,0) opaque red (0xFFFF_0000) -> becomes red (0xF800);
-    // row y=50 (outside overlay) -> preserves blue!
+    // Partial 128×18 ARGB8888 overlay at 0x0404_0000. A refresh always composes a
+    // full picture starting at bg_color (black), so pixels outside the overlay
+    // rectangle become bg_color — the overlay no longer "preserves" old panel
+    // content. MOCOR composes such partial overlays via CAP-to-memory commits
+    // and streams only the finished composed buffer.
     let base_argb = 0x0404_0000u32;
     bus.write32(base_argb, 0x0000_0000);
     bus.write32(base_argb + 4, 0xFFFF_0000);
@@ -1376,16 +1391,16 @@ fn lcdc_osd1_rgb565_and_argb8888_partial_overlay() {
     bus.write32(0x20D0_0064, 0);
     bus.write32(0x20D0_0068, 0xFF);
     bus.write32(0x20D0_0000, 1 << 3);
-    assert_eq!(bus.display.gc9106.framebuffer[0], 0x001F);
-    assert_eq!(bus.display.gc9106.framebuffer[1], 0xF800);
-    assert_eq!(bus.display.gc9106.framebuffer[128 * 50], 0x001F);
+    assert_eq!(bus.display.gc9106.framebuffer[0], 0x0000, "outside rect -> bg_color");
+    assert_eq!(bus.display.gc9106.framebuffer[1], 0xF800, "opaque red overlay dot");
+    assert_eq!(bus.display.gc9106.framebuffer[128 * 50], 0x0000, "outside rect -> bg_color");
     assert_eq!(bus.unhandled_count(), 0);
 }
 
 #[test]
-fn lcdc_img0_4250_plus_full_osd1_argb8888_composites_wallpaper_and_partial_bar() {
+fn lcdc_img0_plus_osd1_capture_to_memory_and_panel_stream() {
     let mut bus = Sc6531eBus::new();
-    // Wallpaper at IMG0 (0x040D_D400): solid green (0x07E0), img_ctrl = 0x4250.
+    // Wallpaper at IMG0 (0x040D_D400): solid green (0x07E0), img_ctrl = 0x4251.
     let wp = 0x040D_D400u32;
     for i in 0..(128 * 160) {
         bus.write16(wp + (i as u32) * 2, 0x07E0);
@@ -1398,7 +1413,7 @@ fn lcdc_img0_4250_plus_full_osd1_argb8888_composites_wallpaper_and_partial_bar()
     bus.write32(txt + ((80 * 128 + 10) * 4), 0xFFFF_FFFF);
 
     bus.write32(0x20D0_0004, (160 << 16) | 128);
-    bus.write32(0x20D0_0020, 0x0000_4250);
+    bus.write32(0x20D0_0020, 0x0000_4251);
     bus.write32(0x20D0_0024, wp >> 2);
     bus.write32(0x20D0_002C, (160 << 16) | 128);
     bus.write32(0x20D0_0030, 128);
@@ -1408,26 +1423,36 @@ fn lcdc_img0_4250_plus_full_osd1_argb8888_composites_wallpaper_and_partial_bar()
     bus.write32(0x20D0_0060, 128);
     bus.write32(0x20D0_0064, 0);
     bus.write32(0x20D0_0068, 0xFF);
+
+    // MOCOR composition: CAP → memory at 0x040D_3300 (CAP_CTRL = 0x55: enable, RGB565 fmt 2).
+    let comp = 0x040D_3300u32;
+    bus.write32(0x20D0_00E0, 0x0000_0055);
+    bus.write32(0x20D0_00E4, comp >> 2);
+    bus.write32(0x20D0_00E8, 0);
+    bus.write32(0x20D0_00EC, (160 << 16) | 128);
+    bus.write32(0x20D0_00F0, 128);
     bus.write32(0x20D0_0000, 1 << 3);
 
-    assert_eq!(bus.display.gc9106.framebuffer[0], 0x07E0);
-    assert_eq!(bus.display.gc9106.framebuffer[80 * 128 + 10], 0xFFFF);
+    // The capture commit writes the composed picture into memory and leaves the panel alone.
+    assert_eq!(bus.display.gc9106.framebuffer[0], 0x0000, "capture must not touch the panel");
+    assert_eq!(bus.read16(comp), 0x07E0, "wallpaper captured into memory");
+    assert_eq!(bus.read16(comp + (80 * 128 + 10) * 2), 0xFFFF, "text captured into memory");
 
-    // Partial 128×18 status bar refresh with stale IMG0 pointer preserves wallpaper + text below y=18.
-    let stale_logo = 0x040D_3300u32;
-    for i in 0..(128 * 160) {
-        bus.write16(stale_logo + (i as u32) * 2, 0xF800);
-    }
-    let bar = 0x0429_B100u32;
-    bus.write32(bar + 4, 0xFF00_00FF); // (1,0) opaque blue
-    bus.write32(0x20D0_0024, stale_logo >> 2);
-    bus.write32(0x20D0_0054, bar >> 2);
-    bus.write32(0x20D0_005C, (18 << 16) | 128);
+    // MOCOR stream commit: CAP → SPI1 TXD (CAP_CTRL = 0x34) paints the panel from
+    // the composed buffer, presented as the RGB565 OSD1 layer (IMG0 disabled).
+    bus.write32(0x20D0_00E0, 0x0000_0034);
+    bus.write32(0x20D0_00E4, mem_map::SPI1_BASE >> 2);
+    bus.write32(0x20D0_0020, 0x0000_4250); // IMG0 disabled
+    bus.write32(0x20D0_0050, 0x0000_4255); // OSD1 RGB565 = composed buffer
+    bus.write32(0x20D0_0054, comp >> 2);
+    bus.write32(0x20D0_005C, (160 << 16) | 128);
+    bus.write32(0x20D0_0060, 128);
+    bus.write32(0x20D0_0064, 0);
+    bus.write32(0x20D0_0068, 0xFF);
     bus.write32(0x20D0_0000, 1 << 3);
 
-    assert_eq!(bus.display.gc9106.framebuffer[1], 0x001F); // status bar icon
-    assert_eq!(bus.display.gc9106.framebuffer[80 * 128 + 10], 0xFFFF); // text preserved
-    assert_eq!(bus.display.gc9106.framebuffer[100 * 128], 0x07E0); // wallpaper preserved
+    assert_eq!(bus.display.gc9106.framebuffer[0], 0x07E0, "wallpaper streamed to panel");
+    assert_eq!(bus.display.gc9106.framebuffer[80 * 128 + 10], 0xFFFF, "text streamed to panel");
     assert_eq!(bus.unhandled_count(), 0);
 }
 
@@ -1453,5 +1478,50 @@ fn keypad_irq_asserts_intc0_bit12_and_clears() {
     bus.write32(0x8700_0010, 1 << 4);
     assert_eq!(bus.read32(0x8700_000C), 0);
     assert_eq!(bus.intc0.irq_raw & (1 << 12), 0);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn keypad_fpmenu_tap_queue_survives_fast_repeats() {
+    // Stage 1 regression: `fpmenu`/`fpdoom` poll `sys_event` at frame granularity
+    // (`syscode.c:670` reads INT_RAW, then writes INT_CLR=0xfff, then decodes
+    // KEY_STATUS), while the GUI injects zero-gap press+release taps. A second
+    // tap of the same key must NOT coalesce into (and be lost inside) the first
+    // tap's still-latched raw bits; each tap has to survive until acknowledged.
+    let mut bus = Sc6531eBus::new();
+
+    // Tap 1: press + immediate release (KeySensitivity::TapOnly pattern).
+    bus.set_key(key_code::DOWN, true);
+    bus.set_key(key_code::DOWN, false);
+    assert_eq!(bus.read32(0x8700_0008), (1 << 0) | (1 << 4));
+
+    // Tap 2: same key again before any consumer drained tap 1.
+    bus.set_key(key_code::DOWN, true);
+    bus.set_key(key_code::DOWN, false);
+    // Raw stays 0x11 (bits idempotent) but the second tap is now queued behind it.
+    assert_eq!(bus.read32(0x8700_0008), (1 << 0) | (1 << 4));
+    assert_eq!(bus.read32(0x8700_002C) & 0xFF, key_code::DOWN as u32);
+
+    // fpmenu's `sys_event` acknowledges everything with INT_CLR=0xfff...
+    bus.write32(0x8700_0010, 0x0FFF);
+    // ...which re-latches the queued tap 2 press instead of dropping it.
+    assert_eq!(
+        bus.read32(0x8700_0008),
+        1 << 0,
+        "queued tap-2 press must re-latch after INT_CLR"
+    );
+    assert_eq!(bus.read32(0x8700_002C) & 0xFF, key_code::DOWN as u32);
+
+    // fpmenu consumes tap 2's press, then its release re-latches on the next ack.
+    bus.write32(0x8700_0010, 0x0FFF);
+    assert_eq!(
+        bus.read32(0x8700_0008),
+        1 << 4,
+        "queued tap-2 release must re-latch after INT_CLR"
+    );
+    // Third ack drains the queue completely.
+    bus.write32(0x8700_0010, 0x0FFF);
+    assert_eq!(bus.read32(0x8700_0008), 0);
+    assert_eq!(bus.read32(0x8700_000C), 0);
     assert_eq!(bus.unhandled_count(), 0);
 }

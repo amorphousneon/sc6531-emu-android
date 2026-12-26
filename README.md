@@ -25,7 +25,7 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 - Runs assert-free across **`136M+` active steps** (`140 s` simulated) with **`735` IRQs**, **`636` `WFI` idle fast-forwards**, and **`unhandled_mmio = 0`**
 
 **Still WIP (Stage 2):**
-- Moving `Keypad` IRQ from `INTC0` bit 9 (which disassembly of `0x0000_BB99` proved is `TIM5`) to the true SC6531E `KEYPAD` `INTC0` line so `Menu` (`Z`) / `Contacts` (`X`) open menus live
+- **Live keypad input works end-to-end**: `LSOFT` opens the 3×3 icon Menu (blue theme, `528` colors), `RSOFT` opens Contacts, `DIAL` and digit keys open/drive the dialer ("Enter number"), D-pad navigates — all driven by real `INTC0` bit 12 keypad IRQs through MOCOR's own ISR (`0x0002_7926`), with zero reverts to the boot logo
 - Draining `Q_P_LAYER1` (`40 / 40` overflow at `t = 140.04 s` because `T_P_LAYER1` waits on unemulated GSM DSP/TDMA baseband interrupts)
 - Audio codec / speaker output
 - Live GUI cold-boot polish for stock `flash.bin` (headless `--recon` is the primary Stage 2 bring-up loop)
@@ -54,7 +54,7 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 | `0x2070_0000` | **SDIO0** | SDHCI/Spreadtrum SDMA block engine (`CMD0/2/3/6/7/8/9/12/13/16/17/18/24/25/55/ACMD41`) with write-through `--sd` image persistence |
 | `0x2080_0000` / `0x6000_0000` | **SPI1 / LCM** | LCM bus & window routed to **GC9106** (`CASET`, `RASET`, `RAMWR`, `MADCTL`, `RDDID`, `RDID4`) |
 | `0x20A0_0000` | **SFC** | SPI Flash Controller command engine (`0x9F` JEDEC ID `0xEF4016`, `0x03/0x0B/0x3B/0x6B/0xBB/0xEB` read, `0x02/0x32` in-memory page program, `0x20/0x52/0xD8` erase) |
-| `0x20D0_0000` | **LCDC** | Display controller with `IMG0` (`+0x20`) + `OSD1` (`+0x50..+0x68`, RGB565 & ARGB8888 alpha-blended partial overlays), dynamic `128×160` / `160×128` blit, `bg_color` clearing, and frame-end IRQ (`INTC0` bit 22) |
+| `0x20D0_0000` | **LCDC** | Display controller with `IMG0` (`+0x20`) + `OSD1` (`+0x50..+0x68`, RGB565 & ARGB8888 alpha-blended) composition routed through the CAP block (`+0xE0..+0xF0`: capture-to-memory at `CAP_BASE<<2` or stream to panel via SPI1 TXD / LCM window), dynamic `128×160` / `160×128` blit, `bg_color` clearing, and frame-end IRQ (`INTC0` bit 22) |
 | `0x20E0_0000` | **ZIPDEC** | Zero-dependency native Rust Spreadtrum `0x5A` LZMA decompressor (direct & windowed modes, `INTC1` bit 13) |
 | `0x3000_0000` / `0x3010_0000` | **DSP / BT Shared Memory** | Primary boot-ack (`+0xFE0 → +0xFE4 = 1`) & mailbox (`INTC0` bit 21) + secondary 64 KiB SHM2 window (`0x3010_0320` ready handshake on `0x8B00_2068` bit 26; BT/CP2 HCI TX `0x3010_0400` / RX `0x3010_05F4` with Command Complete reply via `0x8B00_0160` bits 12/13 → `INTC0` bits 29/30) |
 | `0x4000_0000` | **Internal SRAM** | 128 KiB (reset SVC stack at `0x4000_2000`, FDL1 at `0x4000_4000`) |
@@ -64,7 +64,7 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 | `0x8200_0000..=0x8200_23FF` | **ADI / PMIC / EIC / RTC** | Indirect ADI bridge with echoed offset bits `[27:16]`, SC1161 ID `0x1161_A000`, `PWR_PROTECT` (`0x6E7F → 0x8000`), slow-clock cal, ADC (itel VBAT `3338` ≈ 4000 mV), PMIC RTC (`0x1180..=0x11B8`, `ANA_INT_RTC` bit 2), RTC spare, CODEC, PMIC EIC (`PBINT`, `INTC1` bit 4) |
 | `0x8200_3000..=0x8200_3FFF` | **AUX Analog** | R/W register backing (`aux_8200_3000`) |
 | `0x8300_0000` | **UART0** | TX bytes forwarded to `stderr` |
-| `0x8700_0000` | **Keypad** | 5×5 matrix event queue (`(col << 4) | row` in `KPD_KEY_STATUS`), `INT_EN`/`INT_MASK`/`INT_CLR`, automatic `INTC0` bit 9 IRQ |
+| `0x8700_0000` | **Keypad** | 5×5 matrix (`(col << 4) | row` in `KPD_KEY_STATUS`, latched per-slot across release/`INT_CLR`), `INT_EN`/`INT_MASK`/`INT_CLR` (write-1-to-clear `INT_RAW` only, re-latching queued edges for fast repeats), automatic `INTC0` bit 12 IRQ |
 | `0x8800_0000` | **RF Cal / Control** | R/W backing with ready bits at `0x2038` (bit 0), `0x20CC` (bit 16), `0x20E0` (bits 28 & 24) |
 | `0x8900_0000` | **SIM0** | R/W register backing (`sim0_8900`) |
 | `0x8A00_0000` | **GPIO** | Multi-bank `DATA`/`DMSK`/`DIR`/`IEV`/`IE`/`RIS`/`MIS`/`IC` |

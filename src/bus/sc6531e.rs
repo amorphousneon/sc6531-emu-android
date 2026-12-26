@@ -134,30 +134,16 @@ impl Sc6531eBus {
         }
     }
 
-    /// Synchronize `Keypad` IRQ status onto `INTC0` bit 9.
+    /// Synchronize `Keypad` IRQ status onto `INTC0` bit 12.
     #[inline]
     pub fn sync_keypad_irq(&mut self) {
         self.intc0.set_irq(
             crate::periph::keypad::KEYPAD_INTC0_BIT,
             self.keypad.irq_asserted(),
         );
-        if self.keypad.irq_asserted()
-            || self.keypad.read32(crate::periph::keypad::REG_INT_RAW) != 0
-            || self.current_pc < 0x4000_0000
-            {
-                eprintln!(
-                    "[KPD IRQ] asserted={} raw=0x{:x} en=0x{:x} intc0_en12={} status=0x{:x} pc=0x{:08x}",
-                    self.keypad.irq_asserted(),
-                          self.keypad.read32(crate::periph::keypad::REG_INT_RAW),
-                          self.keypad.read32(crate::periph::keypad::REG_INT_EN),
-                          (self.intc0.irq_en >> 12) & 1,
-                          self.keypad.read32(crate::periph::keypad::REG_KEY_STATUS),
-                          self.current_pc,
-                );
-            }
     }
 
-    /// Update a keypad matrix key and immediately propagate `INTC0` bit 9.
+    /// Update a keypad matrix key and immediately propagate `INTC0` bit 12.
     pub fn set_key(&mut self, code: u8, is_down: bool) {
         self.keypad.set_key(code, is_down);
         self.sync_keypad_irq();
@@ -493,6 +479,12 @@ impl Sc6531eBus {
         }
     }
 
+    /// Compose one LCDC refresh (IMG0 + OSD1 over `bg_color`) and route it through
+    /// the CAP block exactly like the SC6531E hardware does:
+    /// - `CAP_CTRL` (`+0xE0`) bit 0 = 1 → capture the composed picture to memory
+    ///   at `CAP_BASE<<2`; the panel is untouched.
+    /// - bit 0 = 0 and `CAP_BASE<<2` = SPI1 TXD / LCM window → stream to the panel.
+    /// - otherwise → discard; the panel keeps its previous content.
     fn copy_lcdc_framebuffer(&mut self, r: LcdcRefresh) {
         let (fb_w, fb_h) = self
             .display
@@ -500,51 +492,12 @@ impl Sc6531eBus {
             .effective_dims(r.disp_w.max(r.width));
         self.display.gc9106.set_dims(fb_w, fb_h);
 
+        // Compose into a scratch RGB565 picture of the full display size, starting
+        // from bg_color, then IMG0, then the OSD1 overlay (hardware layer order).
         let total = fb_w * fb_h;
-        let is_partial_osd1 = r.osd1.is_some_and(|o| {
-            o.format == crate::periph::display::OsdFormat::Argb8888
-                && (o.dst_x > 0 || o.dst_y > 0 || o.width < fb_w || o.height < fb_h)
-        });
-        let is_redundant_self_flip = !r.layer_enabled
-            && r.osd1.is_some_and(|o| {
-                o.format == crate::periph::display::OsdFormat::Rgb565
-                    && o.base_addr == r.base_addr
-            });
+        let mut pic = vec![r.bg_color; total];
 
-        // If MOCOR flips its un-written-back composite target (IMG0 == OSD1 RGB565), keep
-        // the already-composited framebuffer instead of reverting to the stale boot logo.
-        let osd1_info = r.osd1.map(|o| {
-            let fmt = if o.format == crate::periph::display::OsdFormat::Argb8888 {
-                "ARGB8888"
-            } else if o.format == crate::periph::display::OsdFormat::Rgb565 {
-                "RGB565"
-            } else {
-                "other"
-            };
-            format!("{fmt}@0x{:08x}", o.base_addr)
-        });
-        eprintln!(
-            "[LCDC] pc=0x{:08x} en={} img0=0x{:08x} bg=0x{:04x} osd1={} partial={} self_flip={} had_comp={}",
-            self.current_pc,
-            r.layer_enabled,
-            r.base_addr,
-            r.bg_color,
-            osd1_info.as_deref().unwrap_or("none"),
-                    is_partial_osd1,
-                    is_redundant_self_flip,
-                    self.display.lcdc.has_composited_frame,
-        );
-        if is_redundant_self_flip && self.display.lcdc.has_composited_frame {
-            self.display.refreshed = true;
-            return;
-        }
-
-        // Clear full active panel to bg_color unless this is a partial OSD1 overlay refresh
-        // (e.g. a 128×18 status bar), which must preserve existing pixels outside its rect.
-        if !is_partial_osd1 {
-            self.display.gc9106.framebuffer[..total].fill(r.bg_color);
-        }
-        if r.layer_enabled && !is_partial_osd1 {
+        if r.layer_enabled {
             for y in 0..r.height {
                 let dy = r.dst_y + y;
                 if dy >= fb_h {
@@ -556,8 +509,7 @@ impl Sc6531eBus {
                         break;
                     }
                     let paddr = r.base_addr.wrapping_add(((y * r.pitch + x) * 2) as u32);
-                    let px = self.read_ram16(paddr);
-                    self.display.gc9106.framebuffer[dy * fb_w + dx] = px;
+                    pic[dy * fb_w + dx] = self.read_ram16(paddr);
                 }
             }
         }
@@ -578,7 +530,7 @@ impl Sc6531eBus {
                             let paddr = osd
                                 .base_addr
                                 .wrapping_add(((y * osd.pitch + x) * 2) as u32);
-                            self.display.gc9106.framebuffer[idx] = self.read_ram16(paddr);
+                            pic[idx] = self.read_ram16(paddr);
                         }
                         crate::periph::display::OsdFormat::Argb8888 => {
                             let paddr = osd
@@ -595,7 +547,7 @@ impl Sc6531eBus {
                             let (r8, g8, b8) = if sa >= 255 {
                                 (sr, sg, sb)
                             } else {
-                                let dst = self.display.gc9106.framebuffer[idx];
+                                let dst = pic[idx];
                                 let dr = (((dst >> 11) & 0x1F) as u32) * 255 / 31;
                                 let dg = (((dst >> 5) & 0x3F) as u32) * 255 / 63;
                                 let db = ((dst & 0x1F) as u32) * 255 / 31;
@@ -609,16 +561,50 @@ impl Sc6531eBus {
                             let r5 = ((r8 >> 3) & 0x1F) as u16;
                             let g6 = ((g8 >> 2) & 0x3F) as u16;
                             let b5 = ((b8 >> 3) & 0x1F) as u16;
-                            self.display.gc9106.framebuffer[idx] = (r5 << 11) | (g6 << 5) | b5;
+                            pic[idx] = (r5 << 11) | (g6 << 5) | b5;
                         }
                     }
                 }
             }
         }
-        if r.layer_enabled && r.osd1.is_some_and(|o| o.format == crate::periph::display::OsdFormat::Argb8888) {
-            self.display.lcdc.has_composited_frame = true;
+
+        match r.capture {
+            crate::periph::display::CaptureMode::ToMemory {
+                base_addr,
+                rgb565,
+                x,
+                y: cap_y,
+                w,
+                h,
+                pitch,
+            } => {
+                // Write the requested crop of the composed picture back into RAM
+                // (RGB565, CAP format 2 — MOCOR's composition buffer).
+                if rgb565 {
+                    for row in 0..h {
+                        let py = cap_y + row;
+                        if py >= fb_h {
+                            break;
+                        }
+                        for col in 0..w {
+                            let px = x + col;
+                            if px >= fb_w {
+                                break;
+                            }
+                            let v = pic[py * fb_w + px];
+                            self.write_ram8(base_addr.wrapping_add(((row * pitch + col) * 2) as u32), (v & 0xFF) as u8);
+                            self.write_ram8(base_addr.wrapping_add(((row * pitch + col) * 2 + 1) as u32), (v >> 8) as u8);
+                        }
+                    }
+                }
+                // The panel is untouched on a capture refresh.
+            }
+            crate::periph::display::CaptureMode::ToPanel => {
+                self.display.gc9106.framebuffer[..total].copy_from_slice(&pic);
+                self.display.refreshed = true;
+            }
+            crate::periph::display::CaptureMode::Discard => {}
         }
-        self.display.refreshed = true;
     }
 
     #[inline]

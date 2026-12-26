@@ -146,6 +146,9 @@ fn main() {
             eprintln!("error loading payload: {e}");
             process::exit(1);
         }
+        // Stage 1 payloads (sdboot1 / fpmenu) treat PBINT (EIC bit 1) as a modifier
+        // that routes keypad lookups into an empty +0x90 table.
+        bus.adi.set_power_key(false);
     }
 
     let mut cpu = Cpu::new();
