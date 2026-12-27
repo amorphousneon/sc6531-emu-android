@@ -40,6 +40,7 @@ pub struct Sc6531eBus {
     dma_regs: HashMap<u32, u32>,
     aux_8200_3000: HashMap<u32, u32>,
     rf_8800: HashMap<u32, u32>,
+    fm_stc_irq: bool,
     sim0_8900: HashMap<u32, u32>,
     aux_8a00_2000: HashMap<u32, u32>,
     afe_8d00: HashMap<u32, u32>,
@@ -86,6 +87,7 @@ impl Sc6531eBus {
             bus_mon: HashMap::new(),
             dma_regs: HashMap::new(),
             aux_8200_3000: HashMap::new(),
+            fm_stc_irq: false,
             rf_8800: HashMap::new(),
             sim0_8900: HashMap::new(),
             aux_8a00_2000: HashMap::new(),
@@ -245,6 +247,11 @@ impl Sc6531eBus {
             }
             0x8300_0000..=0x8300_00FF => 0, // UART0: TX FIFO empty / RX empty
             0x8700_0000..=0x8700_FFFF => self.keypad.read32(addr - mem_map::KEYPAD_BASE),
+            0x8800_202C | 0x8800_2034 => {
+                let off = addr - 0x8800_0000;
+                let base = *self.rf_8800.get(&off).unwrap_or(&0);
+                if self.fm_stc_irq { base | 1 } else { base }
+            }
             0x8800_2038 => *self.rf_8800.get(&0x2038).unwrap_or(&0) | 1,
             0x8800_20CC => *self.rf_8800.get(&0x20CC).unwrap_or(&0) | (1 << 16),
             0x8800_20E0 => *self.rf_8800.get(&0x20E0).unwrap_or(&0) | (1 << 28) | (1 << 24),
@@ -346,7 +353,26 @@ impl Sc6531eBus {
                 self.sync_keypad_irq();
             }
             0x8800_0000..=0x8800_FFFF => {
-                self.rf_8800.insert(addr - 0x8800_0000, val);
+                let off = addr - 0x8800_0000;
+                self.rf_8800.insert(off, val);
+                match off {
+                    // FM_EN: bit 31 starts tune/seek; assert STC completion on INTC1 bit 12.
+                    0x2004 if (val & (1 << 31)) != 0 => {
+                        self.fm_stc_irq = true;
+                        let en = *self.rf_8800.get(&0x2018).unwrap_or(&0);
+                        self.intc1.set_irq(12, (en & 1) != 0);
+                    }
+                    // FM_INT_EN: bit 0 enables STC IRQ.
+                    0x2018 => {
+                        self.intc1.set_irq(12, self.fm_stc_irq && (val & 1) != 0);
+                    }
+                    // FM_INT_CLR: bit 0 clears STC IRQ.
+                    0x2030 if (val & 1) != 0 => {
+                        self.fm_stc_irq = false;
+                        self.intc1.set_irq(12, false);
+                    }
+                    _ => {}
+                }
             }
             0x8900_0000..=0x8900_0FFF => {
                 self.sim0_8900.insert(addr - 0x8900_0000, val);
@@ -567,28 +593,7 @@ impl Sc6531eBus {
                 }
             }
         }
-        if std::env::var_os("TRACE_CAP").is_some() {
-         let cap_ctrl = self.display.lcdc.read32(0xE0);
-         let cap_base = self.display.lcdc.read32(0xE4).wrapping_shl(2);
-         let g = &self.display.gc9106;
-         let mode = match r.capture {
-             crate::periph::display::CaptureMode::ToMemory { base_addr, rgb565, x, y, w, h, pitch } => {
-                 format!("MEM({base_addr:#010x} 565={rgb565} {x},{y} {w}x{h} p={pitch})")
-             }
-             crate::periph::display::CaptureMode::ToPanel => "PANEL".to_string(),
-             crate::periph::display::CaptureMode::Discard => "DISCARD".to_string(),
-         };
-         eprintln!(
-             "[TRACE_CAP] {mode} pc={:#010x} ctrl={cap_ctrl:#x} cap_base={cap_base:#010x} \
-              disp={}x{} fb={}x{} caset=({}..={}) raset=({}..={}) madctl={:#04x} \
-              img=({} {:#010x} {},{} {}x{} p={}) osd={:?}",
-             self.current_pc, r.disp_w, r.disp_h, fb_w, fb_h,
-             g.col_start, g.col_end, g.row_start, g.row_end, g.madctl,
-             r.layer_enabled, r.base_addr, r.dst_x, r.dst_y, r.width, r.height, r.pitch,
-             r.osd1.map(|o| (o.base_addr, o.dst_x, o.dst_y, o.width, o.height, o.pitch,
-                 matches!(o.format, crate::periph::display::OsdFormat::Argb8888)))
-         );
-     }
+
         match r.capture {
             crate::periph::display::CaptureMode::ToMemory {
                 base_addr,
@@ -678,7 +683,7 @@ impl Sc6531eBus {
             None
         }
     }
-
+// aw man im so done with this
     #[inline]
     fn read_ram16(&self, addr: u32) -> u16 {
         let lo = self.read_ram8(addr).unwrap_or(0) as u16;
