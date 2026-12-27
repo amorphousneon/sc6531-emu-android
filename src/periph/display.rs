@@ -106,14 +106,22 @@ impl Gc9106 {
     /// Update active framebuffer dimensions (both `128×160` and `160×128` fit `FB_PIXELS`).
     pub fn set_dims(&mut self, w: usize, h: usize) {
         debug_assert!(w * h <= self.framebuffer.len());
+        let dims_changed = self.fb_width != w || self.fb_height != h;
         self.fb_width = w;
         self.fb_height = h;
         let max_c = w.saturating_sub(1) as u16;
         let max_r = h.saturating_sub(1) as u16;
-        self.col_start = self.col_start.min(max_c);
-        self.col_end = self.col_end.min(max_c).max(self.col_start);
-        self.row_start = self.row_start.min(max_r);
-        self.row_end = self.row_end.min(max_r).max(self.row_start);
+        if dims_changed {
+            self.col_start = 0;
+            self.col_end = max_c;
+            self.row_start = 0;
+            self.row_end = max_r;
+        } else {
+            self.col_start = self.col_start.min(max_c);
+            self.col_end = self.col_end.min(max_c).max(self.col_start);
+            self.row_start = self.row_start.min(max_r);
+            self.row_end = self.row_end.min(max_r).max(self.row_start);
+        }
     }
 
     pub fn write_cmd(&mut self, cmd: u8) {
@@ -480,7 +488,7 @@ impl Lcdc {
             let img_ctrl = *self.regs.get(&0x20).unwrap_or(&0);
             let osd1 = {
                 let osd_ctrl = *self.regs.get(&0x50).unwrap_or(&0);
-                if osd_ctrl != 0
+                if (osd_ctrl & 1) != 0
                     && let Some(&word_addr) = self.regs.get(&0x54)
                 {
                     let base_addr = word_addr.wrapping_shl(2);
@@ -651,9 +659,6 @@ impl Display {
         if offset == 0x00 {
             let ctl64 = *self.spi1_regs.get(&0x64).unwrap_or(&0);
             let ctl54 = *self.spi1_regs.get(&0x54).unwrap_or(&0);
-            // Bit 15 of +0x54 acts as the D/C line (0 = cmd, 1 = data).
-            // During spi_recv (RX_EN bit 0 set), retris.bin probes GC9106 with
-            // 16-bit shifted single-byte reads: 0xDA00 -> 0x00, 0xDB00 -> 0x91, 0xDC00 -> 0x06.
             if (ctl64 & 1) != 0 {
                 let cmd_hi = (val >> 8) as u8;
                 match cmd_hi {
@@ -661,7 +666,7 @@ impl Display {
                     0xDB => self.gc9106.set_read_bytes(&[0x91]),
                     0xDC => self.gc9106.set_read_bytes(&[0x06]),
                     _ if (ctl54 & 0x8000) == 0 => self.gc9106.write_cmd(val as u8),
-                    _ => {}
+                    _ => self.gc9106.write_data8(val as u8),
                 }
             } else if (ctl54 & 0x8000) == 0 {
                 self.gc9106.write_cmd(val as u8);

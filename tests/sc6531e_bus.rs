@@ -1363,7 +1363,7 @@ fn lcdc_osd1_rgb565_and_argb8888_partial_overlay() {
     }
     bus.write32(0x20D0_0004, (160 << 16) | 128);
     bus.write32(0x20D0_0020, 0x0000_4250); // IMG0 disabled
-    bus.write32(0x20D0_0050, 0x0000_4254); // OSD1 RGB565
+    bus.write32(0x20D0_0050, 0x0000_4255); // OSD1 RGB565
     bus.write32(0x20D0_0054, base_565 >> 2);
     bus.write32(0x20D0_005C, (160 << 16) | 128);
     bus.write32(0x20D0_0060, 128);
@@ -1384,7 +1384,7 @@ fn lcdc_osd1_rgb565_and_argb8888_partial_overlay() {
     let base_argb = 0x0404_0000u32;
     bus.write32(base_argb, 0x0000_0000);
     bus.write32(base_argb + 4, 0xFFFF_0000);
-    bus.write32(0x20D0_0050, 0x0000_0030); // OSD1 ARGB8888
+    bus.write32(0x20D0_0050, 0x0000_0031); // OSD1 ARGB8888
     bus.write32(0x20D0_0054, base_argb >> 2);
     bus.write32(0x20D0_005C, (18 << 16) | 128);
     bus.write32(0x20D0_0060, 128);
@@ -1417,7 +1417,7 @@ fn lcdc_img0_plus_osd1_capture_to_memory_and_panel_stream() {
     bus.write32(0x20D0_0024, wp >> 2);
     bus.write32(0x20D0_002C, (160 << 16) | 128);
     bus.write32(0x20D0_0030, 128);
-    bus.write32(0x20D0_0050, 0x0000_0030);
+    bus.write32(0x20D0_0050, 0x0000_0031);
     bus.write32(0x20D0_0054, txt >> 2);
     bus.write32(0x20D0_005C, (160 << 16) | 128);
     bus.write32(0x20D0_0060, 128);

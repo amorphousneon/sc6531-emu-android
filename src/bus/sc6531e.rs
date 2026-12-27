@@ -567,7 +567,28 @@ impl Sc6531eBus {
                 }
             }
         }
-
+        if std::env::var_os("TRACE_CAP").is_some() {
+         let cap_ctrl = self.display.lcdc.read32(0xE0);
+         let cap_base = self.display.lcdc.read32(0xE4).wrapping_shl(2);
+         let g = &self.display.gc9106;
+         let mode = match r.capture {
+             crate::periph::display::CaptureMode::ToMemory { base_addr, rgb565, x, y, w, h, pitch } => {
+                 format!("MEM({base_addr:#010x} 565={rgb565} {x},{y} {w}x{h} p={pitch})")
+             }
+             crate::periph::display::CaptureMode::ToPanel => "PANEL".to_string(),
+             crate::periph::display::CaptureMode::Discard => "DISCARD".to_string(),
+         };
+         eprintln!(
+             "[TRACE_CAP] {mode} pc={:#010x} ctrl={cap_ctrl:#x} cap_base={cap_base:#010x} \
+              disp={}x{} fb={}x{} caset=({}..={}) raset=({}..={}) madctl={:#04x} \
+              img=({} {:#010x} {},{} {}x{} p={}) osd={:?}",
+             self.current_pc, r.disp_w, r.disp_h, fb_w, fb_h,
+             g.col_start, g.col_end, g.row_start, g.row_end, g.madctl,
+             r.layer_enabled, r.base_addr, r.dst_x, r.dst_y, r.width, r.height, r.pitch,
+             r.osd1.map(|o| (o.base_addr, o.dst_x, o.dst_y, o.width, o.height, o.pitch,
+                 matches!(o.format, crate::periph::display::OsdFormat::Argb8888)))
+         );
+     }
         match r.capture {
             crate::periph::display::CaptureMode::ToMemory {
                 base_addr,
@@ -600,13 +621,44 @@ impl Sc6531eBus {
                 // The panel is untouched on a capture refresh.
             }
             crate::periph::display::CaptureMode::ToPanel => {
-                self.display.gc9106.framebuffer[..total].copy_from_slice(&pic);
-                self.display.refreshed = true;
+                let g = &mut self.display.gc9106;
+                let cs = g.col_start as usize;
+                let ce = g.col_end as usize;
+                let rs = g.row_start as usize;
+                let re = g.row_end as usize;
+                let win_w = ce.saturating_sub(cs) + 1;
+                let win_h = re.saturating_sub(rs) + 1;
+
+                if r.disp_w == fb_w && r.disp_h == fb_h {
+                    g.framebuffer[..total].copy_from_slice(&pic);
+                    self.display.refreshed = true;
+                } else if win_w == r.disp_w && win_h == r.disp_h && cs < fb_w {
+                    // Honor GC9106 CASET/RASET window for partial updates (no MX/MY flip,
+                    // matching full-frame ToPanel so Stage 1 MADCTL rotation stays intact).
+                    let copy_w = win_w.min(fb_w - cs);
+                    for y in 0..win_h {
+                        let dy = rs + y;
+                        if dy >= fb_h {
+                            break;
+                        }
+                        let src_row = y * fb_w;
+                        let dst_row = dy * fb_w + cs;
+                        g.framebuffer[dst_row..dst_row + copy_w]
+                        .copy_from_slice(&pic[src_row..src_row + copy_w]);
+                    }
+                    self.display.refreshed = true;
+                } else {
+                    eprintln!(
+                        "[PANEL WIN MISMATCH] pc={:#010x} disp={}x{} fb={}x{} caset=({cs}..={ce}) raset=({rs}..={re}) madctl={:#04x}",
+                              self.current_pc, r.disp_w, r.disp_h, fb_w, fb_h, g.madctl
+                    );
+                    g.framebuffer[..total].copy_from_slice(&pic);
+                    self.display.refreshed = true;
+                }
             }
             crate::periph::display::CaptureMode::Discard => {}
         }
     }
-
     #[inline]
     fn read_ram8(&self, addr: u32) -> Option<u8> {
         if let Some(off) = nor_offset(addr) {
