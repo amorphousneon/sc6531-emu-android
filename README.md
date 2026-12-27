@@ -1,40 +1,60 @@
+<div align="center">
+
 # sc6531e-emu
 
-A standalone, pure-Rust emulator for the **Spreadtrum / UNISOC SC6531E** feature-phone SoC (**ARM926EJ-S**, ARMv5TE + Thumb), targeting the **itel it2163** hardware configuration.
+**A standalone, pure-Rust emulator for the Spreadtrum / UNISOC SC6531E feature-phone SoC — targeting the itel it2163.**
 
-Built completely from scratch with a custom CPU interpreter core — **no Unicorn, no QEMU, no Python bindings**.
+ARM926EJ-S · ARMv5TE + Thumb-1 · MOCOR / ThreadX · `eframe` / `egui` desktop front-end
 
----
+[![Rust](https://img.shields.io/badge/Rust-2024_edition-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Dependencies](https://img.shields.io/badge/deps-eframe_%7C_egui_%7C_serde_%7C_toml-4B8BBE?style=flat-square)](Cargo.toml)
+[![Tests](https://img.shields.io/badge/tests-81_passing-2EA44F?style=flat-square)](#testing)
+[![Build](https://img.shields.io/badge/build-offline-555555?style=flat-square)]()
+[![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
 
-## Current Capabilities
+**[Highlights](#highlights) · [Architecture](#architecture) · [Getting Started](#getting-started) · [Boot Profiles](#boot-profiles) · [CLI Usage](#cli-usage) · [GUI Controls](#gui-controls) · [Testing](#testing) · [Roadmap](#roadmap)**
 
-### Stage 1 — Bare-Metal `fpdoom` Ecosystem (Complete)
-- Full chain-boot: **`sdboot1.bin` → `fpmenu.bin` → `fpdoom.bin` / `fpj2me.bin`**
-- Runs **`retris.bin`**, **Doom 1** (`fpdoom.bin`), and **J2ME games** via **`fpj2me.bin`** (*Blur Racing*, *Assassin's Creed*, *God of War*, etc.)
-- Write-through **FAT32 SDIO0** backing image (`--sd`) so logs, RMS saves, and screenshots persist to disk
-- Dynamic **`128×160` ↔ `160×128`** LCD panel geometry with automatic `MADCTL`/LCDC detection and manual overrides
-- Real-time wall-clock `SYST_VALUE` pacing in GUI mode, live MIPS/FPS HUD, and orientation-aware D-pad controls
-
-### Stage 2 — Stock MOCOR / ThreadX RTOS (In Progress)
-Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S reset vector (`0x0000_0000`, `CPSR = 0x0000_00D3`):
-- Enables the **ARM926EJ-S CP15 MMU** (`TTBR = 0x043C_0000`, 1 MiB sections + 2-level coarse/fine pages, Base Restored Abort Model)
-- Runs demand-paged **ZIPDEC** hardware LZMA decompression (**`zip_decodes = 2,174`**)
-- Emits its first **UART0** HDLC diagnostic frame
-- Renders the **full composited MOCOR Home Screen** (`mocor_home_complete.png`: **`00:00`**, **`01/01/2021 FRI`**, **`1/2 Insert SIM`**, **`Menu / Contacts`**, Dual **SIM1/SIM2**, blue **`BT`**, green **battery** over the pink/yellow/green/blue **itel** wallpaper!) plus the official boot logo and colorful animation (`310` colors), driven by real **`LCDC` frame-end IRQs** (`INTC0` bit 22, `104` refreshes)
-- Completes Bluetooth/CP2 HCI init over SHM2 (`0xFCA1`, `0x0C03`, `0x1005`, `0x0C33`, ...), releases `Mutex_Stack`, clears AHB DMA channel pause handshakes (`0x2010_1000..=0x2010_1FC0`), and runs `T_P_APP` (`runs = 167+`, idle on `Q_P_APP`)
-- Runs assert-free across **`136M+` active steps** (`140 s` simulated) with **`735` IRQs**, **`636` `WFI` idle fast-forwards**, and **`unhandled_mmio = 0`**
-
-**Still WIP (Stage 2):**
-- **Live keypad input works end-to-end**: `LSOFT` opens the 3×3 icon Menu (blue theme, `528` colors), `RSOFT` opens Contacts, `DIAL` and digit keys open/drive the dialer ("Enter number"), D-pad navigates — all driven by real `INTC0` bit 12 keypad IRQs through MOCOR's own ISR (`0x0002_7926`), with zero reverts to the boot logo
-- Draining `Q_P_LAYER1` (`40 / 40` overflow at `t = 140.04 s` because `T_P_LAYER1` waits on unemulated GSM DSP/TDMA baseband interrupts)
-- Audio codec / speaker output
-- Live GUI cold-boot polish for stock `flash.bin` (headless `--recon` is the primary Stage 2 bring-up loop)
+</div>
 
 ---
 
-## Architecture & Hardware Map
+> [!NOTE]
+> **No proprietary firmware, ROMs, WADs, JARs, or game files are bundled.** You supply your own dumps. Firmware and extra binaries are always opened **read-only**; only `profiles.toml` (and an explicitly attached SD card image) is ever written.
+
+## Highlights
+
+- **Stage 1 — bare-metal `fpdoom` ecosystem (complete):** full chain-boot **`sdboot1.bin → fpmenu.bin → fpdoom.bin / fpj2me.bin`**, running `retris.bin`, Doom 1, and J2ME games (*Blur Racing*, *Assassin's Creed*, *God of War*, …) with write-through FAT32 SDIO0 persistence and dynamic `128×160 ↔ 160×128` LCD geometry.
+- **Stage 2 — stock MOCOR / ThreadX cold boot (interactive):** boots an unmodified 4 MiB **itel it2163 `flash.bin`** from the ARM926EJ-S reset vector through CP15 MMU, demand-paged ZIPDEC LZMA, SFC/LCDC/OSD1 capture-to-memory, and live keypad IRQs into MOCOR's own ISR. Reaches the composited **home screen**, 3×3 Menu, Contacts, and dialer with working D-pad/digit input.
+- **Profile-driven desktop app:** persistent boot profiles (`~/.config/sc6531e-emu/profiles.toml`), a profile editor with native `kdialog`/`zenity` pickers and read-only path validation, and CLI overrides for quick boots.
+- **Toggleable `itel it2163` virtual handset:** procedural rounded matte-black shell with clickable softkeys, Call/End, D-pad/OK, and 3×4 keypad — or bring your own PNG shell overlay from `~/.config/sc6531e-emu/assets/`.
+- **Background emulation worker:** the UI never blocks on emulation. CPU + bus run on a dedicated thread behind a double-buffered frame/stat channel with pause, reset, profile reboot, and clean shutdown.
+- **100% native Rust:** custom ARM926EJ-S interpreter core with **no Unicorn, no QEMU, no Python bindings**.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Desktop["eframe / egui desktop app"]
+        UI["Toolbar · HUD<br/>Profile editor"]
+        BODY["itel it2163 shell<br/>procedural / PNG overlay"]
+        UI <--> BODY
+    end
+
+    subgraph Worker["sc6531e-emu-worker thread"]
+        CPU["ARM926EJ-S core<br/>ARMv5TE + Thumb-1"]
+        BUS["SC6531E bus & peripherals<br/>LCDC · keypad · timers · SFC · SDIO"]
+        CPU <--> BUS
+    end
+
+    STORE["~/.config/sc6531e-emu<br/>profiles.toml"] <--> UI
+    INPUT["Keyboard / mouse"] --> UI
+    UI -- "WorkerCommand<br/>KeyEvent · Pause · Reboot · Shutdown" --> Worker
+    Worker -- "FramePacket · Arc&lt;Mutex&gt;<br/>RGBA · FPS · MIPS · PC" --> UI
+    FS["read-only firmware & images"] --> Worker
+```
 
 ### CPU Core (`src/cpu/`)
+
 | Component | Details |
 | :--- | :--- |
 | **ARM926EJ-S Core** | Pure-Rust ARMv5TE + Thumb-1 interpreter (`r0..r15`, banked `USR/SYS/SVC/IRQ/FIQ/ABT/UND` registers & `SPSR`, `BXJ` fallback to `BX`) |
@@ -43,6 +63,7 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 | **CP15 & MMU** | Main ID `0x4106_9265`, 1 MiB sections, 2-level coarse/fine tables (64 KiB / 4 KiB / 1 KiB), lazily allocated 256-entry direct-mapped TLB (`MMU=0` fast path), high vectors (`V`), `WFI` (`c7, c0, 4`), D-cache test/clean (`Z=1`), Base Restored Data Abort |
 
 ### Memory Map & Peripherals (`src/bus/sc6531e.rs`, `src/periph/`)
+
 | Base Address | Peripheral / Region | Model Details |
 | :--- | :--- | :--- |
 | `0x0000_0000` (alias `0x1000_0000`) | **NOR Flash (XIP)** | 4 MiB read-only XIP window (first 4 MiB loaded from 16 MiB mirrored dumps); NV writes go through SFC in memory only |
@@ -64,7 +85,7 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 | `0x8200_0000..=0x8200_23FF` | **ADI / PMIC / EIC / RTC** | Indirect ADI bridge with echoed offset bits `[27:16]`, SC1161 ID `0x1161_A000`, `PWR_PROTECT` (`0x6E7F → 0x8000`), slow-clock cal, ADC (itel VBAT `3338` ≈ 4000 mV), PMIC RTC (`0x1180..=0x11B8`, `ANA_INT_RTC` bit 2), RTC spare, CODEC, PMIC EIC (`PBINT`, `INTC1` bit 4) |
 | `0x8200_3000..=0x8200_3FFF` | **AUX Analog** | R/W register backing (`aux_8200_3000`) |
 | `0x8300_0000` | **UART0** | TX bytes forwarded to `stderr` |
-| `0x8700_0000` | **Keypad** | 5×5 matrix (`(col << 4) | row` in `KPD_KEY_STATUS`, latched per-slot across release/`INT_CLR`), `INT_EN`/`INT_MASK`/`INT_CLR` (write-1-to-clear `INT_RAW` only, re-latching queued edges for fast repeats), automatic `INTC0` bit 12 IRQ |
+| `0x8700_0000` | **Keypad** | 5×5 matrix (`(col << 4) \| row` in `KPD_KEY_STATUS`, latched per-slot across release/`INT_CLR`), `INT_EN`/`INT_MASK`/`INT_CLR` (write-1-to-clear `INT_RAW` only, re-latching queued edges for fast repeats), automatic `INTC0` bit 12 IRQ |
 | `0x8800_0000` | **RF Cal / Control** | R/W backing with ready bits at `0x2038` (bit 0), `0x20CC` (bit 16), `0x20E0` (bits 28 & 24) |
 | `0x8900_0000` | **SIM0** | R/W register backing (`sim0_8900`) |
 | `0x8A00_0000` | **GPIO** | Multi-bank `DATA`/`DMSK`/`DIR`/`IEV`/`IE`/`RIS`/`MIS`/`IC` |
@@ -76,52 +97,115 @@ Cold-booting an unmodified 4 MiB **itel it2163** `flash.bin` from the ARM926EJ-S
 | `0x8F00_0000` | **System Misc** | R/W register backing (`sys_8f00`) |
 | `0x9000_0000` | **USB UDC** | R/W stub |
 
----
+## Getting Started
 
-## Build & Test
+**Requirements**
 
-Requires Rust (2024 edition) with cached offline dependencies (`eframe`/`egui` 0.27.2; `serde`/`serde_json` for optional dev tests).
+- Rust with the **2024 edition** (Rust 1.85+)
+- A desktop session for the `eframe`/`egui` GUI (Linux)
+- Optional: `kdialog` or `zenity` for native **Browse…** file pickers (manual path entry always works too)
+- Your own firmware dumps / payloads and, optionally, game files
+
+**Build and test (offline):**
 
 ```bash
-# Run the full test suite (71 unit & integration tests)
+# Run the full test suite — 81 unit & integration tests
 cargo test --offline
 
 # Build the optimized release binary
 cargo build --offline --release
 ```
 
-`tests/single_step.rs` also includes an optional **SingleStepTests/ARM7TDMI** harness that runs automatically if JSON test vectors are placed locally and gracefully skips otherwise.
+Dependencies are `eframe`/`egui` 0.27.2, `image` 0.24.9 (PNG only), `serde`, and `toml` (`serde_json` is dev-only). This workspace is developed and verified with `--offline`; if your Cargo cache is empty on a fresh clone, run `cargo fetch` once first.
 
----
+**Launch the desktop app (no arguments):**
 
-## Usage
+```bash
+./target/release/sc6531e-emu
+```
 
-### CLI Flags (from `src/main.rs`)
+On first run it creates `~/.config/sc6531e-emu/profiles.toml` with two editable profiles:
+
+| Default profile | Mode | Purpose |
+| :--- | :--- | :--- |
+| `Stage 1: fpdoom` | `Stage1BareMetal` | `sdboot1 → fpmenu → fpdoom/fpj2me`, optional flash and SD image |
+| `Stage 2: MOCOR` | `Stage2Mocor` | Stock itel it2163 `flash.bin` with realtime `SYST` |
+
+Open **Edit Paths…**, point the profiles at your files (**Browse…** or type paths), then **Save & Reboot**. Missing/unreadable paths are validated inline before saving.
+
+## Boot Profiles
+
+Profiles live at `$XDG_CONFIG_HOME/sc6531e-emu/profiles.toml` (defaulting to `~/.config/sc6531e-emu/profiles.toml`). `active` is the zero-based selected profile.
+
+```toml
+active = 1
+
+[[profiles]]
+name = "Stage 1: fpdoom"
+mode = "Stage1BareMetal"
+sdboot1 = "/path/to/sdboot1.bin"
+fpmenu_or_fpdoom = "/path/to/fpmenu.bin"
+flash_bin = "/path/to/flash.bin"
+extra_bins = [["sd", "/path/to/fpdoom_sd.img"]]
+realtime_syst = true
+show_body = true
+
+[[profiles]]
+name = "Stage 2: MOCOR"
+mode = "Stage2Mocor"
+flash_bin = "/path/to/flash.bin"
+extra_bins = []
+realtime_syst = true
+show_body = true
+```
+
+- **Profile editor:** add, duplicate, rename, or delete profiles; toggle `realtime_syst` and `show_body`; add/remove dynamic extra bins. **Save** persists without rebooting; **Save & Reboot** validates paths, writes TOML, and boots a fresh CPU + bus in the worker.
+- **Stage 1 boot:** if `sdboot1` is set it loads there (at `0x1400_0000` by default), otherwise `fpmenu_or_fpdoom` is booted directly. Optional `flash_bin` is loaded read-only as NOR.
+- **Stage 2 boot:** requires `flash_bin`; resets the CPU at `0x0000_0000` and loads the NOR image read-only into memory.
+- **`show_body`** is persisted per profile and can be toggled live from the toolbar. The **Show Body** toggle also remembers your choice in the active matching saved profile when using CLI overrides.
+- **`extra_bins`** entries are `[slot, path]` pairs:
+
+| Slot | Loaded as |
+| :--- | :--- |
+| `sd`, `sd_image`, `sdio`, `sdcard` — or empty name with `.img` | FAT32 SDIO0 backing image (write-through on `CMD24`/`CMD25`) |
+| empty, `psram`, `psram_alias`, `psram_preset`, `preset` | PSRAM alias at `0x1400_0000` |
+| `psram_phys`, `psram_base` | Physical PSRAM at `0x0400_0000` |
+| `sram` | Internal SRAM at `0x4000_0000` |
+| `flash`, `nor` | In-memory NOR flash image |
+| `nv` | Read-only accessibility check (NV storage remains in-memory) |
+| `0xADDR` | Raw bytes at an explicit hex address |
+
+Unknown slot names fail with an inline error. Optional **shell PNG overlays** are picked up from `~/.config/sc6531e-emu/assets/` as `itel_it2163_shell.png`, `itel_it2163.png`, or `shell.png` — draw the shell with a transparent screen cutout.
+
+## CLI Usage
+
 | Flag | Description |
 | :--- | :--- |
-| `--bin <path>` | Load a bare-metal payload binary (`retris.bin`, `sdboot1.bin`, `fpj2me.bin`, etc.) |
-| `--load-addr <hex>` | Payload load address (default `0x14000000`) |
-| `--entry <hex>` | Entry PC (defaults to `--load-addr` with `--bin`, or `0x00000000` with `--flash` only) |
-| `--flash <path>` | Load a 4 MiB (or first 4 MiB of a 16 MiB mirrored) NOR flash dump |
+| *(no args)* | Open the GUI using the active profile from `profiles.toml` |
+| `--bin <path>` | GUI override: load a bare-metal payload (`sdboot1.bin`, `fpdoom.bin`, `fpj2me.bin`, …) |
+| `--load-addr <hex>` | Payload load address for `--bin` (default `0x1400_0000`) |
+| `--entry <hex>` | Entry PC (defaults to `--load-addr` with `--bin`, else `0x0000_0000`) |
+| `--flash <path>` | Load a 4 MiB (or first 4 MiB of a 16 MiB mirrored) NOR flash dump; GUI boots Stage 2 directly |
 | `--sd <path>` | Attach a FAT32 SD card image to SDIO0 (write-through persistence) |
 | `--headless` | Run without opening a GUI window |
 | `--recon` | Headless diagnostic mode: logs CP15 accesses, deduplicated unhandled MMIO, exception vectors, and hottest PCs |
 | `--steps <N>` | Instruction limit for `--headless` / `--recon` (default `100000`) |
-| `--stop-pc <hex>` | Stop headless execution on hitting a specific PC and dump `LR`, `SP`, `r0..r3`, `CPSR` |
+| `--stop-pc <hex>` | Stop headless execution on hitting a PC and dump `LR`, `SP`, `r0..r3`, `CPSR` |
 | `--dump-fb <out.ppm>` | Save the final framebuffer as a binary PPM image |
 
-### Examples
+**Examples**
 
-**Stage 1 — Chain-boot `sdboot1` → `fpmenu` → Doom 1 / `fpj2me` (GUI):**
 ```bash
-cargo run --offline --release -- \
+# Stage 1 — chain-boot sdboot1 → fpmenu → Doom 1 / fpj2me (GUI override)
+./target/release/sc6531e-emu \
   --bin /path/to/sdboot1.bin \
   --flash /path/to/flash.bin \
   --sd /path/to/fpdoom_sd.img
-```
 
-**Stage 2 — Cold-boot stock `flash.bin` (Headless Recon):**
-```bash
+# Stage 2 — cold-boot stock flash.bin with live GUI (~20 s to home screen)
+./target/release/sc6531e-emu --flash /path/to/flash.bin
+
+# Stage 2 — headless recon + framebuffer dump
 ./target/release/sc6531e-emu \
   --flash /path/to/flash.bin \
   --recon \
@@ -129,25 +213,73 @@ cargo run --offline --release -- \
   --dump-fb /tmp/flash_recon.ppm
 ```
 
-### GUI Controls
+CLI overrides construct an in-memory profile for that launch and do not overwrite your saved profiles.
+
+## GUI Controls
+
+**Toolbar:** profile switcher · **Edit Paths…** · **Pause/Resume** · **Reset** · **Show Body: ON/OFF** · **Rotate** · **Layout** · **KeyRot** · **Keys** · live MIPS/FPS/PC/Key HUD.
+
 | Input | Action |
 | :--- | :--- |
+| Mouse — virtual body | Click/tap or hold any on-screen key: softkeys, D-pad, OK, Call, End/Power, digits, `*`, `#` |
 | `Arrow Keys` | D-pad (auto-rotated to match screen & `MADCTL` orientation) |
 | `Enter` | Center / OK |
 | `Z` / `X` | Left Soft / Right Soft |
 | `C` | Dial / Call |
+| `Backspace` | End / Power (PMIC EIC `PBINT`) |
 | `0`–`9` | Numeric keypad |
-| `F2` | Cycle `Rotate` (`0°` / `90° CW` / `180°` / `90° CCW`) |
-| `F3` | Cycle `Layout` (`Auto` / `128×160` / `160×128`) |
-| `F4` | Cycle `KeyRot` (`Auto` / `0°` / `90° CW` / `180°` / `90° CCW`) |
-| HUD `Keys` button | Cycle key sensitivity (`Normal` / `Slow (Menu)` / `Tap Only`) |
+| `-` / `=` | `*` / `#` |
+| `F2` | Cycle **Rotate** (`0°`, `90° CW`, `180°`, `90° CCW`) |
+| `F3` | Cycle **Layout** (`Auto`, `128×160`, `160×128`) |
+| `F4` | Cycle **KeyRot** (`Auto`, `0°`, `90° CW`, `180°`, `90° CCW`) |
+| `Keys` button | Cycle key sensitivity (`Normal`, `Slow (Menu)`, `Tap Only`) |
 
----
+With **Show Body** on, the procedural matte-black itel it2163 shell frames the LCD; with it off, the LCD is shown centered and aspect-preserved with nearest-neighbor scaling. Keyboard and virtual buttons share the same key pipeline, so both inject identical scan codes into the emulated keypad.
 
-## Legal & Credits
+## Testing
 
-- **No proprietary firmware, ROMs, WADs, or JARs are included** in this repository. Users must supply their own firmware dumps and game files.
-- **Hardware References:**
-  - [`ilyakurdyukov/fpdoom`](https://github.com/ilyakurdyukov/fpdoom) & `spreadtrum_flash` for bare-metal SC6531E bring-up, timer/SPI/LCDC behavior, and test payloads.
-  - [`rohit746/nokia105-emu`](https://github.com/rohit746/nokia105-emu) for SC6531E PMIC, ADI, SFC, DSP, EIC, and cold-boot register documentation (read-only reference).
-- Licensed under the GNU's Not Unix Not Unix Not Unix Not Unix Affero General Public License v3. 
+```bash
+cargo test --offline
+cargo build --offline --release
+```
+
+| Suite | Tests | Covers |
+| :--- | ---: | :--- |
+| `lib` (`src/`) | 24 | CPU helpers, controller/display, profile persistence, GUI input bridging, worker boot/reboot/publish, virtual body pointer handling |
+| `armv5te` | 10 | ARMv5TE/Thumb decoding, DSP ops, CP15 MMU/abort semantics |
+| `sc6531e_bus` | 46 | Peripherals, LCDC/CAP/OSD1, SFC, SDIO, keypad queues/IRQs, timers, AON/ADI/DSP handshakes |
+| `single_step` | 1 | Optional SingleStepTests/ARM7TDMI harness (runs when JSON vectors are present, skips otherwise) |
+
+## Project Layout
+
+```text
+src/
+├── cpu/          ARM926EJ-S core, CP15 MMU, barrel shifter, Thumb
+├── bus/          SC6531E memory map + bus wiring
+├── periph/       LCDC/GC9106, SFC, SDIO, keypad, timers, ADI/PMIC, DSP, ZIPDEC…
+├── config/       Profile/BootMode model + XDG profile store
+├── ui/           egui app, background worker, it2163 shell, native dialogs
+└── main.rs       CLI parsing, headless/recon runner, GUI startup
+tests/            ARMv5TE, bus/peripheral, single-step integration tests
+examples/         Keypad/keymap diagnostics
+```
+
+See **[DEVLOG.md](DEVLOG.md)** for the chronological hardware bring-up and root-cause notes, and **[AGENTS.md](AGENTS.md)** for engineering guardrails.
+
+## Roadmap
+
+**Working now:** Stage 1 chain-boot + Doom/J2ME/retris · Stage 2 cold boot to live MOCOR home screen and interactive Menu/Contacts/dialer · profile editor and persistent boot profiles · itel it2163 virtual body with keyboard/mouse input · background worker with live HUD.
+
+**Stage 2 remaining gaps:**
+
+- **GSM baseband / `T_P_LAYER1`:** `Q_P_LAYER1` eventually fills at `t ≈ 140 s` because the unmodeled GSM DSP/TDMA baseband never drains it. Minimal baseband event modeling is the next bring-up step for long idle runs.
+- **Audio:** audio codec / speaker output is not modeled yet.
+- **FM radio:** RF tuning/seek completion is intentionally deferred (`0x0400_51AE` freeze is understood; see DEVLOG #31).
+
+## Legal and Credits
+
+- **No proprietary firmware, ROMs, WADs, JARs, or game files are included** in this repository. Users must supply their own firmware dumps and game files.
+- **Hardware references:**
+  - [`ilyakurdyukov/fpdoom`](https://github.com/ilyakurdyukov/fpdoom) & `spreadtrum_flash` — bare-metal SC6531E bring-up, timer/SPI/LCDC behavior, and test payloads.
+  - [`rohit746/nokia105-emu`](https://github.com/rohit746/nokia105-emu) — SC6531E PMIC, ADI, SFC, DSP, EIC, and cold-boot register documentation (used as a read-only reference).
+- **License:** [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0).
