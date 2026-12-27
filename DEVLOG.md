@@ -282,3 +282,27 @@ Disassembling `0x0827_32A0..0x0827_3354`, `0x0807_522E`/`0x0807_5254`, and the S
 - **Verification:**
   - `diag_keymap` `DOWN DOWN` trace took `0x14002628` (`+0x10`), read `r2 = 0x5` at `0x14002650`, returned `r0 = 0x0` at `0x140044a2`, and moved the framebuffer hash to `e2949b1e54c09b1041fab7e1e52ed3f74b83c054eef551b8d79e4bea8beb260a` (scrolling down to `GTA 1`).
   - Live GUI verified working in **both** Stage 1 (`sdboot1 → fpmenu` / `fpdoom`) and Stage 2 (stock MOCOR `flash.bin`).
+  
+### 30. Partial Window Redraws (`SPI1` `RX_EN` Drop), `Gc9106::set_dims` Clamp & `OSD1` Bit-0 Gate (`v0.7-noblackshift`)
+- **Symptoms:**
+  - Stage 2 MOCOR partial updates (3×3 menu highlights, Multimedia headers, Phone settings, Tetris®) either shifted to `(0, 0)` with black wipes or stopped redrawing because `Gc9106` `CASET`/`RASET` stayed glued to `(0..=127)` / `(0..=159)`.
+  - Entering Video Player (`160×128` landscape) and exiting back to `128×160` portrait left `row_end` permanently clamped at `127`.
+  - Stale `OSD1` strips persisted over subsequent full-screen `IMG0` `ToMemory` captures (e.g., the `128×98` 3×3 menu icons stamped over the top half of FM Radio, and the highlighted `2.Play 5 free trial(s` row stamped over the top of Tetris®'s splash).
+- **Root causes:**
+  1. **`SPI1` `RX_EN` silently dropping data bytes (`src/periph/display.rs`):** MOCOR leaves `SPI1` `+0x64` (`ctl64`) at `0x0000_0003` (`RX_EN` bit 0 set) even during normal LCD writes. Inside `Display::spi1_write32`, the `(ctl64 & 1) != 0` branch only handled `0xDA`/`0xDB`/`0xDC` ID probes and command bytes (`ctl54 & 0x8000 == 0`), hitting `_ => {}` on every data byte (`ctl54 & 0x8000 != 0`) and discarding all four `CASET` (`0x2A`) and `RASET` (`0x2B`) parameter bytes.
+  2. **`Gc9106::set_dims` window bounds (`src/periph/display.rs`):** Switching from `160×128` back to `128×160` clamped `row_end` down to `127` and never restored it to `159`.
+  3. **`OSD1` missing `LAYER_ENABLE` bit-0 gate (`src/periph/display.rs`):** `Lcdc::write32` checked `if osd_ctrl != 0` on `+0x50` instead of `if (osd_ctrl & 1) != 0` (`LAYER_ENABLE = 1 << 0`, confirmed against `lcd.py`). When MOCOR disabled `OSD1` by clearing bit 0 while leaving format/endian bits non-zero, the emulator kept compositing the previous `OSD1` rectangle.
+- **Fixes (`src/periph/display.rs`, `src/bus/sc6531e.rs`, `tests/sc6531e_bus.rs`):**
+  - Routed data writes in `Display::spi1_write32`'s `RX_EN` branch to `self.gc9106.write_data8(val as u8)`.
+  - Implemented partial window-aware blitting in `CaptureMode::ToPanel` honoring `col_start..=col_end` and `row_start..=row_end` when `win_w == r.disp_w && win_h == r.disp_h` (preserving Stage 1 full-frame `MADCTL` rotation).
+  - Reset `col_start..=col_end` and `row_start..=row_end` to full frame bounds inside `Gc9106::set_dims` whenever `(fb_width, fb_height)` changes.
+  - Gated `OSD1` (`+0x50`) on `(osd_ctrl & 1) != 0` and updated the three legacy `OSD1` test writes in `tests/sc6531e_bus.rs` (`0x4254 → 0x4255`, `0x0030 → 0x0031`).
+- **Verification (`3e6090f`, tagged `v0.7-noblackshift`):**
+  - Boot animation restored cleanly with zero black shifts, zero `(0, 0)` partial-redraw jumps, and zero stale `OSD1` stamps across homescreen, 3×3 menu, Settings, Multimedia, Contacts, and built-in games (including Tetris®).
+  - Temporary debug probes removed; **`72/72` tests pass**, `0` warnings.
+
+### 31. FM Radio Freeze Recon (`0x0400_51AE`, `0x8800_20xx`, `INTC1` Bit 12 — Deferred)
+- **Symptom:** Launching FM Radio from the 3×3 grid pinned the CPU at ~7–9 MIPS and ignored all keypad input (including `Exit`).
+- **Root cause (disassembled from `0x0400_5080..0x0400_5440` and `[FM STRUCT]` `0x042C_2E0C..0x042C_2E4C`):**
+  - FM init wrote target frequency `87,500 kHz` (`0x0801_55CC`) to `0x8800_200C`, enabled `FM_INT_EN` (`0x8800_2018 = 1`), unmasked **`INTC1` bit 12** (`0x0000_1000`, global IRQ 44), cleared `0x8800_2030`, started tune/seek via `0x8800_2004` bit 31 (`0x8001_12EE`), and entered a non-yielding Thumb spin loop at **`0x0400_519E..0x0400_51B6`** waiting on `*(volatile uint8_t*)0x042C_2E44 == 1` (set by the FM Seek/Tune Complete ISR).
+- **Status:** Asserting `INTC1` bit 12 on `0x8800_2004` bit 31 (with STC status on `0x8800_202C`/`0x8800_2034` and W1C on `0x8800_2030`) cleared the `0x0400_51AE` busy-wait, after which FM Radio parked on the next unemulated RF/audio stage. Intentionally deferred as out-of-scope (FM RF tuner is not needed).
