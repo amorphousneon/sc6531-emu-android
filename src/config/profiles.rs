@@ -1,0 +1,244 @@
+//! Boot profiles persisted to `~/.config/sc6531e-emu/profiles.toml`.
+//!
+//! Paths are read strictly read-only at boot time (`std::fs::read` /
+//! `Sdio::load_image_file`). A profile never writes to a firmware dump.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Boot path for a profile.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootMode {
+    /// `sdboot1` + `fpmenu`/`fpdoom` + optional flash/assets.
+    Stage1BareMetal,
+    /// Stock `flash.bin` (+ optional NV / PSRAM preset / SD image).
+    Stage2Mocor,
+}
+
+impl BootMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stage1BareMetal => "Stage 1: Bare Metal",
+            Self::Stage2Mocor => "Stage 2: MOCOR",
+        }
+    }
+}
+
+/// One bootable emulator configuration.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub name: String,
+    pub mode: BootMode,
+    pub sdboot1: Option<PathBuf>,
+    pub fpmenu_or_fpdoom: Option<PathBuf>,
+    pub flash_bin: Option<PathBuf>,
+    /// Free-form named extras: `sd` (SDIO image), `psram`, `sram`, `nv`, `0xADDR`.
+    pub extra_bins: Vec<(String, PathBuf)>,
+    pub realtime_syst: bool,
+    pub show_body: bool,
+}
+
+impl Profile {
+    /// Default Stage 1 profile: editable bare-metal chain-boot paths.
+    pub fn default_stage1() -> Self {
+        Self {
+            name: "Stage 1: fpdoom".to_string(),
+            mode: BootMode::Stage1BareMetal,
+            sdboot1: None,
+            fpmenu_or_fpdoom: None,
+            flash_bin: None,
+            extra_bins: Vec::new(),
+            realtime_syst: true,
+            show_body: true,
+        }
+    }
+
+    /// Default Stage 2 profile: stock MOCOR firmware with realtime SYST.
+    pub fn default_stage2() -> Self {
+        Self {
+            name: "Stage 2: MOCOR".to_string(),
+            mode: BootMode::Stage2Mocor,
+            sdboot1: None,
+            fpmenu_or_fpdoom: None,
+            flash_bin: None,
+            extra_bins: Vec::new(),
+            realtime_syst: true,
+            show_body: true,
+        }
+    }
+}
+
+/// Persisted profile list plus the active profile index.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ProfileStore {
+    #[serde(default)]
+    pub active: usize,
+    pub profiles: Vec<Profile>,
+}
+
+impl Default for ProfileStore {
+    fn default() -> Self {
+        Self {
+            active: 0,
+            profiles: vec![Profile::default_stage1(), Profile::default_stage2()],
+        }
+    }
+}
+
+impl ProfileStore {
+    /// Load and validate a `profiles.toml` file.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let mut store: Self =
+            toml::from_str(&text).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
+        if store.profiles.is_empty() {
+            return Err(format!("{} contains no profiles", path.display()));
+        }
+        if store.active >= store.profiles.len() {
+            store.active = 0;
+        }
+        Ok(store)
+    }
+
+    /// Persist profiles atomically enough for a desktop config file.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let text = toml::to_string_pretty(self)
+            .map_err(|e| format!("cannot serialize profiles: {e}"))?;
+        std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+
+    /// Load `path`, creating the two default profiles on first run.
+    ///
+    /// Returns `(store, warning)` where `warning` is a non-fatal message to
+    /// surface inline in the UI (e.g. a corrupt file fell back to defaults).
+    pub fn load_or_init(path: &Path) -> (Self, Option<String>) {
+        match Self::load(path) {
+            Ok(store) => (store, None),
+            Err(err) => {
+                if path.exists() {
+                    let store = Self::default();
+                    (store, Some(format!("{err}; using default profiles")))
+                } else {
+                    let store = Self::default();
+                    let warning = store
+                        .save(path)
+                        .err()
+                        .map(|e| format!("Could not create default profiles: {e}"));
+                    (store, warning)
+                }
+            }
+        }
+    }
+
+    /// Active profile, clamping `active` defensively.
+    pub fn active_profile(&self) -> Option<&Profile> {
+        self.profiles.get(self.active).or_else(|| self.profiles.first())
+    }
+
+    /// Ensure an active index is valid (useful after edits/deletes).
+    pub fn clamp_active(&mut self) {
+        if self.profiles.is_empty() {
+            self.active = 0;
+        } else if self.active >= self.profiles.len() {
+            self.active = self.profiles.len() - 1;
+        }
+    }
+}
+
+/// `$XDG_CONFIG_HOME/sc6531e-emu` or `$HOME/.config/sc6531e-emu`.
+pub fn config_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        let base = PathBuf::from(xdg);
+        if base.is_absolute() {
+            return base.join("sc6531e-emu");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".config").join("sc6531e-emu");
+    }
+    PathBuf::from(".config").join("sc6531e-emu")
+}
+
+/// `~/.config/sc6531e-emu/profiles.toml`.
+pub fn profiles_path() -> PathBuf {
+    config_dir().join("profiles.toml")
+}
+
+/// `~/.config/sc6531e-emu/assets` (optional external shell PNG artwork).
+pub fn assets_dir() -> PathBuf {
+    config_dir().join("assets")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_file(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "sc6531e_profile_test_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            name
+        ))
+    }
+
+    #[test]
+    fn default_profiles_match_spec() {
+        let store = ProfileStore::default();
+        assert_eq!(store.profiles.len(), 2);
+        assert_eq!(store.profiles[0].name, "Stage 1: fpdoom");
+        assert_eq!(store.profiles[0].mode, BootMode::Stage1BareMetal);
+        assert_eq!(store.profiles[1].name, "Stage 2: MOCOR");
+        assert_eq!(store.profiles[1].mode, BootMode::Stage2Mocor);
+        assert!(store.profiles[1].realtime_syst);
+    }
+
+    #[test]
+    fn roundtrip_with_extra_bins() {
+        let path = temp_file("profiles.toml");
+        let mut store = ProfileStore {
+            active: 1,
+            ..ProfileStore::default()
+        };
+        store.profiles[0].sdboot1 = Some(PathBuf::from("/tmp/sdboot1.bin"));
+        store.profiles[0].extra_bins.push((
+            "sd".to_string(),
+            PathBuf::from("/tmp/fpdoom_sd.img"),
+        ));
+        store.profiles[1].flash_bin = Some(PathBuf::from("/tmp/flash.bin"));
+        store.profiles[1].show_body = false;
+        store.save(&path).expect("save");
+        let loaded = ProfileStore::load(&path).expect("load");
+        assert_eq!(loaded, store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_or_init_creates_defaults_once() {
+        let path = temp_file("init/profiles.toml");
+        let (store, warning) = ProfileStore::load_or_init(&path);
+        assert!(warning.is_none());
+        assert!(path.exists());
+        assert_eq!(store, ProfileStore::default());
+        let (reloaded, warning) = ProfileStore::load_or_init(&path);
+        assert!(warning.is_none());
+        assert_eq!(reloaded, store);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}

@@ -1,5 +1,7 @@
 use sc6531e_emu::bus::{AccessType, Bus, Sc6531eBus, mem_map};
+use sc6531e_emu::config::{BootMode, Profile, ProfileStore, profiles_path};
 use sc6531e_emu::cpu::Cpu;
+use sc6531e_emu::ui::{CliBoot, GuiStartup};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::{env, fs, process};
@@ -83,9 +85,13 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: sc6531e-emu [--bin <path>] [--load-addr 0x14000000] [--entry <hex>] \
-                     [--flash <path>] [--sd <path>] [--headless|--recon --steps <N>] [--stop-pc <hex>] \
-                     [--dump-fb <out.ppm>]"
+                    "Usage: sc6531e-emu [options]\n\
+                     \n\
+                     Desktop GUI (no --bin/--flash): loads ~/.config/sc6531e-emu/profiles.toml\n\
+                     CLI overrides: [--bin <path>] [--load-addr 0x14000000] [--entry <hex>]\n\
+                     \x20              [--flash <path>] [--sd <path>]\n\
+                     Headless:      --headless|--recon [--bin <path>|--flash <path>] --steps <N>\n\
+                     \x20              [--stop-pc <hex>] [--dump-fb <out.ppm>]"
                 );
                 process::exit(0);
             }
@@ -93,8 +99,11 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
 
-    if bin.is_none() && flash.is_none() {
-        return Err("missing required --bin <path> or --flash <path> (try --help)".to_string());
+    let has_payload = bin.is_some() || flash.is_some();
+    if headless && !has_payload {
+        return Err(
+            "--headless/--recon requires --bin <path> or --flash <path> (try --help)".to_string(),
+        );
     }
     let default_entry = if bin.is_some() { load_addr } else { mem_map::NOR_BASE };
     Ok(CliArgs {
@@ -111,6 +120,90 @@ fn parse_args() -> Result<CliArgs, String> {
     })
 }
 
+fn apply_sd_override(profile: &mut Profile, sd: Option<&PathBuf>) {
+    let Some(sd) = sd else {
+        return;
+    };
+    if let Some((_, slot)) = profile.extra_bins.iter_mut().find(|(name, _)| {
+        matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "sd" | "sd_image" | "sdio" | "sdcard"
+        )
+    }) {
+        *slot = sd.clone();
+    } else {
+        profile.extra_bins.push(("sd".to_string(), sd.clone()));
+    }
+}
+
+fn build_gui_startup(args: &CliArgs) -> GuiStartup {
+    let store_path = profiles_path();
+    let (store, notice) = ProfileStore::load_or_init(&store_path);
+    let cli_override = if args.bin.is_some() || args.flash.is_some() {
+        let mut profile = if let Some(bin) = &args.bin {
+            let mut p = Profile::default_stage1();
+            p.name = format!(
+                "CLI: {}",
+                bin.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "bin".to_string())
+            );
+            // Keep the legacy `--bin` semantics: load this payload directly at
+            // `--load-addr` / `--entry` (e.g. sdboot1.bin or fpdoom.bin).
+            p.fpmenu_or_fpdoom = Some(bin.clone());
+            p.flash_bin = args.flash.clone();
+            p
+        } else {
+            let mut p = Profile::default_stage2();
+            let flash = args.flash.as_ref().expect("flash path checked above");
+            p.name = format!(
+                "CLI: {}",
+                flash
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "flash".to_string())
+            );
+            p.flash_bin = Some(flash.clone());
+            p
+        };
+        if let Some(saved) = store
+            .active_profile()
+            .filter(|p| p.mode == profile.mode)
+            .or_else(|| store.profiles.iter().find(|p| p.mode == profile.mode))
+        {
+            profile.show_body = saved.show_body;
+        }
+        apply_sd_override(&mut profile, args.sd.as_ref());
+        Some(CliBoot {
+            profile,
+            load_addr: args.load_addr,
+            entry: Some(args.entry),
+        })
+    } else if let (Some(sd), Some(saved)) = (&args.sd, store.active_profile().cloned()) {
+        // `--sd` without `--bin`/`--flash`: override the active profile's SD image.
+        let mut profile = saved;
+        apply_sd_override(&mut profile, Some(sd));
+        let entry = match profile.mode {
+            BootMode::Stage1BareMetal => args.load_addr,
+            BootMode::Stage2Mocor => mem_map::NOR_BASE,
+        };
+        Some(CliBoot {
+            profile,
+            load_addr: args.load_addr,
+            entry: Some(entry),
+        })
+    } else {
+        None
+    };
+    GuiStartup {
+        store,
+        store_path,
+        cli_override,
+        initial_machine: None,
+        notice,
+    }
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
@@ -119,6 +212,15 @@ fn main() {
             process::exit(1);
         }
     };
+
+    if !args.headless {
+        let startup = build_gui_startup(&args);
+        if let Err(e) = sc6531e_emu::ui::run_startup(startup) {
+            eprintln!("UI error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
 
     let mut bus = Sc6531eBus::new();
 
@@ -286,8 +388,5 @@ fn main() {
             }
             println!("Saved framebuffer to {}", out.display());
         }
-    } else if let Err(e) = sc6531e_emu::ui::run(cpu, bus, args.bin.is_some()) {
-        eprintln!("UI error: {e}");
-        process::exit(1);
     }
 }
