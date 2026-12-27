@@ -8,17 +8,17 @@ Read this before modifying `sc6531e-emu`. These rules prevent regressions across
 
 1. **100% Native Rust, Offline Builds, Zero Warnings:**
    - Never add Unicorn, QEMU, Python bindings, or online-only crates.
-   - Keep the UI lightweight: existing `eframe`/`egui`, `serde`/`toml`, and `image` (PNG only). No GTK, Electron, or `rfd`; native pickers use `kdialog`/`zenity` on a helper thread with manual path entry as fallback.
+   - Keep the UI lightweight: existing `eframe`/`egui`, `serde`/`toml`, and `image` (PNG only). No GTK, Electron, or `rfd`; native pickers use `kdialog`/`zenity` on a helper thread with manual path entry as fallback. The SD Image Editor may shell out to `dosfstools`/`mtools` (`mkfs.vfat`/`mkfs.fat`/`mformat`, `mmd`, `mcopy`), never new crates.
    - Always pass `--offline` to Cargo:
      - `cargo check --offline --all-targets`
      - `cargo test --offline`
      - `cargo build --offline --release`
-   - Every turn must end with **0 warnings** and **all tests passing** (currently `81/81`: `24` lib, `10` `armv5te`, `46` `sc6531e_bus`, `1` `single_step`).
+   - Every turn must end with **0 warnings** and **all tests passing** (currently `90/90`: `33` lib, `10` `armv5te`, `46` `sc6531e_bus`, `1` `single_step`).
 
 2. **Protect External Files & Read-Only References:**
    - `/mnt/hdd/nokia105-emu` is a **strictly read-only** hardware reference. Never modify it and never copy proprietary assets from it.
    - Never modify `/home/amorphn/original_firmware_backup/flash.bin` on disk. SFC page program / sector erase **must remain in-memory only** (`Sfc::write32_with_nor` operating on `self.nor: Vec<u8>`).
-   - All profile firmware/binary/asset paths are loaded strictly read-only (`std::fs::read` or a read-only open for NV validation). The optional SD card image keeps its intentional write-through `CMD24`/`CMD25` persistence.
+   - All profile firmware/binary/asset paths are loaded strictly read-only (`std::fs::read` or a read-only open for NV validation). The optional SD card image keeps its intentional write-through `CMD24`/`CMD25` persistence. The SD Image Editor only reads an opened `.img` (via `mcopy -s` extraction) and may replace an output `.img` solely on explicit **Package** via temp-file + atomic rename.
    - Never use `/home/amorphn/Documents/fpdoom` (reference `/tmp/fpdoom-upstream` if present).
 
 3. **Zero Stage 1 Regressions:**
@@ -36,6 +36,7 @@ Read this before modifying `sc6531e-emu`. These rules prevent regressions across
    - Virtual body buttons use `Sense::click_and_drag()` / `is_pointer_button_down_on()` (never naive click-only handling), so dragging off a button still emits release. Suppress body input while the editor is open and release all keys on focus loss, rotation, body hide, or editor open. Same-frame taps are bridged through `merge_virtual_down` without double-pressing normal release frames.
    - Red End/Power uses synthetic `body::KEY_POWER = 0xFE` → `bus.adi.set_power_key` + `INTC1` `PMIC_INTC1_BIT`; other virtual keys share the exact `key_code::*` and `KeyFilter` pipeline with keyboard bindings.
    - Profile `Save & Reboot` must validate readable paths, persist TOML, and then cleanly boot a fresh CPU/bus. Keep inline errors instead of panics. Do not reload the shell overlay every frame; keep its mtime-gated cache and optional `assets/itel_it2163_shell.png` lookup.
+   - SD Image Editor (`src/ui/sd_editor.rs`) is a virtual FAT32 tree editor opened from the toolbar **SD Image…** button or **Edit Profiles & Paths → SD Image Editor…**. Keep edits staged in memory, extract opened images read-only into a private temp workspace (auto-detecting MBR partition offset vs. superfloppy and passing `-i image@@offset` to mtools for MBR images), run packaging off the UI thread into a fresh temp **MBR disk image** (partition 1 type `0x0C` at LBA `2048`, FAT32 formatted only in that partition, populated via `mmd`/`mcopy -i <img>@@1048576`) + atomic rename, preserve drag/drop (`ctx.input(|i| i.raw.dropped_files.clone())`) and hover highlight (`hovered_files`), update the active profile's `sd` extra bin on **Package & Attach**, and delete the staging workspace on `Drop`/close. Do not touch `src/periph/*`, `src/cpu/*`, or `src/bus/*` for editor work.
 
 5. **Repository Hygiene:**
    - Delete any temporary diagnostic tests (`tests/diag_*.rs`) and temporary diagnostic examples/scripts before finishing a turn.
@@ -51,7 +52,7 @@ Read this before modifying `sc6531e-emu`. These rules prevent regressions across
 - **Cross-reference hardware docs:** Check `/mnt/hdd/nokia105-emu/` (`docs/BOOT.md`, `adi.py`, `battery.py`, `dsp.py`, `efuse.py`, `eic.py`, `gpio.py`, `lzma_engine.py`, `pmic.py`, `sfc.py`).
 - **Trap `SCI_ASSERT` at entry (`0x0000_1CFC`):** `LR=0x0000_78B3`, `0x0000_1C2C`, and `0x0000_1A86` are post-assert shutdown/halt tails. Always use `--stop-pc 0x00001cfc` (or a temporary entry trace) to catch the *real* caller and arguments.
 - **Verify IRQ mappings from RAM:** ThreadX's live 58-entry IRQ table at `0x042C_1A8C` is the ground truth for `INTC0`/`INTC1`/`INTC2` bit assignments.
-- **Add focused regression tests:** Every new CPU invariant or peripheral handshake gets a unit test in `tests/armv5te.rs` or `tests/sc6531e_bus.rs`; UI/config/worker invariants get focused inline `#[cfg(test)]` tests (`src/config/profiles.rs`, `src/ui/worker.rs`, `src/ui/body.rs`, `src/ui/mod.rs`).
+- **Add focused regression tests:** Every new CPU invariant or peripheral handshake gets a unit test in `tests/armv5te.rs` or `tests/sc6531e_bus.rs`; UI/config/worker invariants get focused inline `#[cfg(test)]` tests (`src/config/profiles.rs`, `src/ui/worker.rs`, `src/ui/body.rs`, `src/ui/dialogs.rs`, `src/ui/sd_editor.rs`, `src/ui/mod.rs`).
 - **Keep Stage 2 loops fast:** Use `./target/release/sc6531e-emu --flash <path> --recon --steps <N>` for multi-million-step traces. For the live GUI, Stage 2 `realtime_syst = true` normally takes ~20 s wall-clock to reach the MOCOR home screen; 4–10 s WFI pauses at `PC=0x40000150` are normal boot behavior, not a stall.
 - **Isolate GUI changes:** Exercise no-arg launch with an isolated `XDG_CONFIG_HOME` (e.g. `XDG_CONFIG_HOME=$(mktemp -d)`) to verify first-run profile creation without touching the user's real config. `libEGL warning: egl: failed to create dri2 screen` on this host is harmless.
 
@@ -63,7 +64,8 @@ Read this before modifying `sc6531e-emu`. These rules prevent regressions across
 - Do **not** gate ARM926EJ-S `WFI` fast-forward on `CPSR.I == 0` — real ARM926EJ-S wakes from `WFI` (`MCR p15, 0, rX, c7, c0, 4`) on any unmasked `INTC` IRQ/FIQ regardless of `CPSR.I/F`, and ThreadX enters `WFI` at `0x4000_014C` with `I = 1`.
 - Do **not** break `unhandled_mmio_is_deduplicated` (it uses unmapped `0x8E00_0010`).
 - Do **not** treat `BodyOutput::clicked` as a press on every clicked frame — only same-frame taps not already held (`merge_virtual_down`); normal clicks report `clicked` on their release frame after an earlier `pressed` frame.
-- Do **not** block or freeze the UI thread with synchronous file dialogs or emulator stepping; keep dialogs async and stepping in the worker.
+- Do **not** block or freeze the UI thread with synchronous file dialogs or emulator stepping; keep dialogs async, packaging/extraction on background threads, and stepping in the worker.
+- Do **not** write an `.img` during editing/open/extraction or delete/rename source files; only **Package** (temp file + atomic rename) writes the output image.
 
 ---
 
@@ -71,9 +73,9 @@ Read this before modifying `sc6531e-emu`. These rules prevent regressions across
 
 The emulator is now a **profile-driven desktop app** plus a live interactive Stage 2 phone:
 
-- **Desktop front-end:** persistent boot profiles (`Stage 1: fpdoom`, `Stage 2: MOCOR` defaults), profile editor with read-only path validation and async native browse, slim toolbar/HUD, toggleable procedural **itel it2163** shell with clickable keypad (plus optional PNG shell overlay), and a dedicated worker thread publishing RGBA frames + stats through `FramePacket`.
+- **Desktop front-end:** persistent boot profiles (`Stage 1: fpdoom`, `Stage 2: MOCOR` defaults), profile editor with read-only path validation and async native browse, interactive FAT32 **SD Image Editor** (virtual tree, drag/drop, atomic packaging + attach to `sd`), slim toolbar/HUD, toggleable procedural **itel it2163** shell with clickable keypad (plus optional PNG shell overlay), and a dedicated worker thread publishing RGBA frames + stats through `FramePacket`.
 - **Stage 1:** `sdboot1 → fpmenu → fpdoom / fpj2me` with real-time `SYST`, write-through SDIO0, dynamic `128×160` ↔ `160×128` LCD, and complete retris/Doom/J2ME compatibility.
-- **Stage 2:** stock 4 MiB `flash.bin` cold-boots through CP15 MMU, ZIPDEC LZMA demand paging (`zip_decodes = 2,174`), SFC/LCDC/OSD1 capture-to-memory, and live `INTC0` bit 12 keypad input into MOCOR's own ISR (`0x0002_7926`). Home screen (`00:00`, `01/01/2021 FRI`, `1/2 Insert SIM`, `Menu / Contacts`, Dual SIM, BT, battery), 3×3 Menu, Contacts, and dialer are all live with zero red-logo reverts; `unhandled_mmio = 0`, `0` warnings, `81/81` tests green.
+- **Stage 2:** stock 4 MiB `flash.bin` cold-boots through CP15 MMU, ZIPDEC LZMA demand paging (`zip_decodes = 2,174`), SFC/LCDC/OSD1 capture-to-memory, and live `INTC0` bit 12 keypad input into MOCOR's own ISR (`0x0002_7926`). Home screen (`00:00`, `01/01/2021 FRI`, `1/2 Insert SIM`, `Menu / Contacts`, Dual SIM, BT, battery), 3×3 Menu, Contacts, and dialer are all live with zero red-logo reverts; `unhandled_mmio = 0`, `0` warnings, `90/90` tests green.
 - **Root causes preserved for reference:**
   - **Red `itel` logo revert (fixed):** SC6531E LCDC composes bg_color → IMG0 → OSD1 and routes every `CTRL` bit-3 refresh through the **CAP block** (`+0xE0..+0xF0`): `CAP_CTRL` bit 0 = 1 captures to memory at `CAP_BASE<<2` (MOCOR composites into `0x040d3300`; panel untouched); bit 0 = 0 with `CAP_BASE<<2` = SPI1 TXD (`0x6900_0000`) streams to panel; else discard. Modeled as `CaptureMode` in `src/periph/display.rs` + `copy_lcdc_framebuffer` (`src/bus/sc6531e.rs`); no `self_flip`/partial-preserve hacks.
   - **Keypad contract (fixed):** `KPD_INT_CLR` (`+0x10`) write-1 clears `INT_RAW` latches only; `KPD_KEY_STATUS` (`+0x2C`) latches the last per-slot byte across release/`INT_CLR`; slots start at `0x08`; IRQ line = `INTC0` bit **12**. Per-slot overflow queues preserve fast repeated taps for Stage 1's frame-granular `fpmenu` polling.

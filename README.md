@@ -8,7 +8,7 @@ ARM926EJ-S · ARMv5TE + Thumb-1 · MOCOR / ThreadX · `eframe` / `egui` desktop 
 
 [![Rust](https://img.shields.io/badge/Rust-2024_edition-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Dependencies](https://img.shields.io/badge/deps-eframe_%7C_egui_%7C_serde_%7C_toml-4B8BBE?style=flat-square)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/tests-81_passing-2EA44F?style=flat-square)](#testing)
+[![Tests](https://img.shields.io/badge/tests-90_passing-2EA44F?style=flat-square)](#testing)
 [![Build](https://img.shields.io/badge/build-offline-555555?style=flat-square)]()
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
 
@@ -27,6 +27,7 @@ ARM926EJ-S · ARMv5TE + Thumb-1 · MOCOR / ThreadX · `eframe` / `egui` desktop 
 - **Stage 2 — stock MOCOR / ThreadX cold boot (interactive):** boots an unmodified 4 MiB **itel it2163 `flash.bin`** from the ARM926EJ-S reset vector through CP15 MMU, demand-paged ZIPDEC LZMA, SFC/LCDC/OSD1 capture-to-memory, and live keypad IRQs into MOCOR's own ISR. Reaches the composited **home screen**, 3×3 Menu, Contacts, and dialer with working D-pad/digit input.
 - **Profile-driven desktop app:** persistent boot profiles (`~/.config/sc6531e-emu/profiles.toml`), a profile editor with native `kdialog`/`zenity` pickers and read-only path validation, and CLI overrides for quick boots.
 - **Toggleable `itel it2163` virtual handset:** procedural rounded matte-black shell with clickable softkeys, Call/End, D-pad/OK, and 3×4 keypad — or bring your own PNG shell overlay from `~/.config/sc6531e-emu/assets/`.
+- **Interactive FAT32 SD Image Editor:** OpenIV-style virtual browser/editor for SD card images — create or open an image, browse folders, add/rename/delete entries, drag & drop files recursively, then package atomically and attach as the active profile's `sd` extra bin.
 - **Background emulation worker:** the UI never blocks on emulation. CPU + bus run on a dedicated thread behind a double-buffered frame/stat channel with pause, reset, profile reboot, and clean shutdown.
 - **100% native Rust:** custom ARM926EJ-S interpreter core with **no Unicorn, no QEMU, no Python bindings**.
 
@@ -37,7 +38,9 @@ flowchart LR
     subgraph Desktop["eframe / egui desktop app"]
         UI["Toolbar · HUD<br/>Profile editor"]
         BODY["itel it2163 shell<br/>procedural / PNG overlay"]
+        SD["SD Image Editor<br/>FAT32 virtual tree"]
         UI <--> BODY
+        UI <--> SD
     end
 
     subgraph Worker["sc6531e-emu-worker thread"]
@@ -104,12 +107,13 @@ flowchart LR
 - Rust with the **2024 edition** (Rust 1.85+)
 - A desktop session for the `eframe`/`egui` GUI (Linux)
 - Optional: `kdialog` or `zenity` for native **Browse…** file pickers (manual path entry always works too)
+- Optional: `dosfstools` + `mtools` (`mkfs.vfat`/`mkfs.fat` or `mformat`, `mmd`, `mcopy`) for the SD Image Editor
 - Your own firmware dumps / payloads and, optionally, game files
 
 **Build and test (offline):**
 
 ```bash
-# Run the full test suite — 81 unit & integration tests
+# Run the full test suite — 90 unit & integration tests
 cargo test --offline
 
 # Build the optimized release binary
@@ -217,7 +221,7 @@ CLI overrides construct an in-memory profile for that launch and do not overwrit
 
 ## GUI Controls
 
-**Toolbar:** profile switcher · **Edit Paths…** · **Pause/Resume** · **Reset** · **Show Body: ON/OFF** · **Rotate** · **Layout** · **KeyRot** · **Keys** · live MIPS/FPS/PC/Key HUD.
+**Toolbar:** profile switcher · **Edit Paths…** · **SD Image…** · **Pause/Resume** · **Reset** · **Show Body: ON/OFF** · **Rotate** · **Layout** · **KeyRot** · **Keys** · live MIPS/FPS/PC/Key HUD.
 
 | Input | Action |
 | :--- | :--- |
@@ -236,6 +240,20 @@ CLI overrides construct an in-memory profile for that launch and do not overwrit
 
 With **Show Body** on, the procedural matte-black itel it2163 shell frames the LCD; with it off, the LCD is shown centered and aspect-preserved with nearest-neighbor scaling. Keyboard and virtual buttons share the same key pipeline, so both inject identical scan codes into the emulated keypad.
 
+## SD Image Editor (FAT32)
+
+Open the editor from the toolbar **SD Image…** button or **Edit Profiles & Paths → SD Image Editor…**. It provides an OpenIV-style virtual browse/edit workflow on top of `dosfstools`/`mtools` without adding any Rust dependencies:
+
+- **New Image:** choose 32 / 64 / 128 MB (or a custom 32–2048 MB size) and start with an empty staged tree.
+- **Open Existing .img…:** pick an MBR-partitioned or superfloppy FAT32 image with `kdialog`/`zenity`. The first 512 bytes are inspected to tell an MBR partition table apart from a raw FAT boot sector; MBR images use the partition's starting LBA (`mcopy -s -i image@@offset`), while superfloppy images use `-i image`. Extraction is **read-only** into a temporary staging folder, then listed with folder navigation. The source image is not modified.
+- **Browse & edit:** breadcrumb bar + **Up** navigation, folder/file rows with recursive size, subfolder counts, and `existing` vs `newly staged` source status; **New Folder**, **Rename**, and **Delete** actions for the current directory.
+- **Add content:** **Add Files…** / **Add Folder…** native pickers, or drag & drop files/folders from your file manager into the current folder (subdirectories preserved recursively; a subtle drop-zone highlight appears while hovering files).
+- **Choose Save Location:** editable output `.img` path + **Save As…** (`kdialog --getsavefilename` / `zenity --file-selection --save`), defaulting to `~/.local/share/sc6531e-emu/sd.img`.
+- **Package:** runs on a background thread and writes a fresh disk image: a 512-byte MBR at sector 0 with one primary W95 FAT32 LBA partition (type `0x0C`, start LBA `2048`), a FAT32 filesystem formatted only inside partition 1 (`mkfs.vfat`/`mkfs.fat`/`mformat`), and `mmd`/`mcopy -i <temp>@@1048576` populating that partition. The finished image is atomically renamed over the output path; the existing `.img` is never touched until you explicitly click Package.
+- **Package & Attach to Profile (sd):** same as Package, and adds/updates the active profile's `extra_bins` entry with slot `sd` pointing at the saved `.img`.
+
+If `dosfstools` or `mtools` is missing, the editor reports the missing tools inline with install guidance. Closing the window removes its temporary staging directory.
+
 ## Testing
 
 ```bash
@@ -245,7 +263,7 @@ cargo build --offline --release
 
 | Suite | Tests | Covers |
 | :--- | ---: | :--- |
-| `lib` (`src/`) | 24 | CPU helpers, controller/display, profile persistence, GUI input bridging, worker boot/reboot/publish, virtual body pointer handling |
+| `lib` (`src/`) | 33 | CPU helpers, controller/display, profile persistence, GUI input bridging, worker boot/reboot/publish, virtual body pointer handling, SD editor virtual tree/MBR FAT32 mtools packaging and cleanup |
 | `armv5te` | 10 | ARMv5TE/Thumb decoding, DSP ops, CP15 MMU/abort semantics |
 | `sc6531e_bus` | 46 | Peripherals, LCDC/CAP/OSD1, SFC, SDIO, keypad queues/IRQs, timers, AON/ADI/DSP handshakes |
 | `single_step` | 1 | Optional SingleStepTests/ARM7TDMI harness (runs when JSON vectors are present, skips otherwise) |
@@ -258,7 +276,7 @@ src/
 ├── bus/          SC6531E memory map + bus wiring
 ├── periph/       LCDC/GC9106, SFC, SDIO, keypad, timers, ADI/PMIC, DSP, ZIPDEC…
 ├── config/       Profile/BootMode model + XDG profile store
-├── ui/           egui app, background worker, it2163 shell, native dialogs
+├── ui/           egui app, SD image editor, background worker, it2163 shell, native dialogs
 └── main.rs       CLI parsing, headless/recon runner, GUI startup
 tests/            ARMv5TE, bus/peripheral, single-step integration tests
 examples/         Keypad/keymap diagnostics
@@ -268,7 +286,7 @@ See **[DEVLOG.md](DEVLOG.md)** for the chronological hardware bring-up and root-
 
 ## Roadmap
 
-**Working now:** Stage 1 chain-boot + Doom/J2ME/retris · Stage 2 cold boot to live MOCOR home screen and interactive Menu/Contacts/dialer · profile editor and persistent boot profiles · itel it2163 virtual body with keyboard/mouse input · background worker with live HUD.
+**Working now:** Stage 1 chain-boot + Doom/J2ME/retris · Stage 2 cold boot to live MOCOR home screen and interactive Menu/Contacts/dialer · profile editor and persistent boot profiles · itel it2163 virtual body with keyboard/mouse input · interactive FAT32 SD Image Editor with drag & drop and atomic packaging · background worker with live HUD.
 
 **Stage 2 remaining gaps:**
 

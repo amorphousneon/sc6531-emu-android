@@ -6,6 +6,7 @@
 
 pub mod body;
 pub mod dialogs;
+pub mod sd_editor;
 pub mod worker;
 
 use crate::bus::Sc6531eBus;
@@ -435,6 +436,19 @@ fn validate_profile_paths(profile: &Profile) -> Result<(), String> {
     Ok(())
 }
 
+fn set_profile_sd_slot(profile: &mut Profile, path: &Path) {
+    if let Some((_, slot_path)) = profile.extra_bins.iter_mut().find(|(name, _)| {
+        matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "sd" | "sd_image" | "sdio" | "sdcard"
+        )
+    }) {
+        *slot_path = path.to_path_buf();
+    } else {
+        profile.extra_bins.push(("sd".to_string(), path.to_path_buf()));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PathSlot {
     Sdboot1,
@@ -494,6 +508,9 @@ pub struct EmulatorApp {
     editor_selected: usize,
     editor_error: Option<String>,
     pending_dialog: Option<PendingDialog>,
+
+    // Optional interactive FAT32 SD image editor window
+    sd_editor: Option<sd_editor::SdEditor>,
 
     // Worker bridge
     cli_load_addr: Option<u32>,
@@ -597,6 +614,7 @@ impl EmulatorApp {
             editor_selected,
             editor_error: None,
             pending_dialog: None,
+            sd_editor: None,
             cli_load_addr,
             cli_entry,
             worker_tx: None,
@@ -832,6 +850,74 @@ impl EmulatorApp {
         self.show_editor = true;
     }
 
+    fn open_sd_editor(&mut self) {
+        if self.sd_editor.is_none() {
+            self.sd_editor = Some(sd_editor::SdEditor::new());
+        }
+    }
+
+    fn attach_sd_to_profile(&mut self, path: &Path) -> Result<String, String> {
+        if self.show_editor {
+            let idx = self
+                .editor_selected
+                .min(self.draft_store.profiles.len().saturating_sub(1));
+            let Some(draft) = self.draft_store.profiles.get_mut(idx) else {
+                return Err("No profile selected in the profile editor".to_string());
+            };
+            set_profile_sd_slot(draft, path);
+            let name = draft.name.clone();
+            if idx == self.store.active && idx < self.store.profiles.len() {
+                set_profile_sd_slot(&mut self.store.profiles[idx], path);
+                if let Err(err) = self.store.save(&self.store_path) {
+                    return Err(format!(
+                        "updated profile '{name}' in the editor, but could not save profiles.toml: {err}"
+                    ));
+                }
+                Ok(format!("attached to active profile '{name}' (sd slot)"))
+            } else {
+                Ok(format!(
+                    "attached to profile '{name}' (sd slot; click Save in Edit Profiles & Paths to persist)"
+                ))
+            }
+        } else {
+            if self.store.profiles.is_empty() {
+                return Err("No profile is available to attach the SD image".to_string());
+            }
+            let idx = self.store.active.min(self.store.profiles.len() - 1);
+            let name = {
+                let profile = &mut self.store.profiles[idx];
+                set_profile_sd_slot(profile, path);
+                profile.name.clone()
+            };
+            self.store.save(&self.store_path).map_err(|err| {
+                format!("could not save profiles.toml after updating '{name}': {err}")
+            })?;
+            Ok(format!("attached to active profile '{name}' (sd slot)"))
+        }
+    }
+
+    fn show_sd_editor(&mut self, ctx: &egui::Context) {
+        let Some(mut editor) = self.sd_editor.take() else {
+            return;
+        };
+        let result = editor.show(ctx);
+        if let Some(path) = result.attach_path {
+            match self.attach_sd_to_profile(&path) {
+                Ok(msg) => editor.set_success(format!(
+                    "Packaged FAT32 image {} and {msg}.",
+                    path.display()
+                )),
+                Err(err) => editor.set_error(format!(
+                    "Packaged FAT32 image {} but could not attach it: {err}",
+                    path.display()
+                )),
+            }
+        }
+        if !result.close {
+            self.sd_editor = Some(editor);
+        }
+    }
+
     fn start_dialog(&mut self, ctx: &egui::Context, profile_idx: usize, slot: PathSlot) {
         if self.pending_dialog.is_some() {
             self.editor_error = Some("A file dialog is already open".to_string());
@@ -1063,6 +1149,7 @@ impl EmulatorApp {
             .min(self.draft_store.profiles.len().saturating_sub(1));
         let mut action_save = false;
         let mut action_save_reboot = false;
+        let mut open_sd_editor = false;
         let mut dialog_request: Option<(usize, PathSlot)> = None;
         let mut remove_extra: Option<(usize, usize)> = None;
         let config_display = self.store_path.display().to_string();
@@ -1222,10 +1309,28 @@ impl EmulatorApp {
                                                 PathBuf::new(),
                                             ));
                                         }
-                                        ui.small(
-                                            "slot: sd, psram, sram, nv, flash, or 0xADDR",
-                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !dialog_open,
+                                                egui::Button::new("SD Image Editor…"),
+                                            )
+                                            .on_hover_text(
+                                                "Create/edit a FAT32 SD image and attach it as extra bin slot sd",
+                                            )
+                                            .clicked()
+                                        {
+                                            open_sd_editor = true;
+                                        }
                                     });
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(
+                                                "slot: sd, psram, sram, nv, flash, or 0xADDR",
+                                            )
+                                            .small(),
+                                        )
+                                        .wrap(true),
+                                    );
                                     for (i, (slot_name, slot_path)) in
                                         profile.extra_bins.iter_mut().enumerate()
                                     {
@@ -1305,6 +1410,9 @@ impl EmulatorApp {
         self.editor_selected = selected;
         self.show_editor = open && !close_window;
 
+        if open_sd_editor {
+            self.open_sd_editor();
+        }
         if let Some((prof_idx, slot)) = dialog_request {
             self.start_dialog(ctx, prof_idx, slot);
         }
@@ -1471,7 +1579,7 @@ impl eframe::App for EmulatorApp {
         self.last_focused = focused;
 
         // Existing global keyboard shortcuts (disabled while editing paths).
-        let editor_open = self.show_editor;
+        let editor_open = self.show_editor || self.sd_editor.is_some();
         let (rotate_pressed, layout_pressed, key_rot_pressed) = if editor_open {
             (false, false, false)
         } else {
@@ -1498,6 +1606,7 @@ impl eframe::App for EmulatorApp {
         let mut do_reset = false;
         let mut toggle_body = false;
         let mut open_editor = false;
+        let mut open_sd_editor = false;
         let mut cycle_rot_btn = false;
         let mut cycle_layout_btn = false;
         let mut cycle_key_rot_btn = false;
@@ -1534,6 +1643,9 @@ impl eframe::App for EmulatorApp {
                     });
                 if ui.button("Edit Paths…").clicked() {
                     open_editor = true;
+                }
+                if ui.button("SD Image…").clicked() {
+                    open_sd_editor = true;
                 }
                 ui.separator();
                 if ui.button(paused_label).clicked() {
@@ -1606,6 +1718,9 @@ impl eframe::App for EmulatorApp {
         if open_editor {
             self.open_profile_editor();
         }
+        if open_sd_editor {
+            self.open_sd_editor();
+        }
         if toggle_pause {
             self.toggle_pause();
         }
@@ -1642,7 +1757,7 @@ impl eframe::App for EmulatorApp {
         }
 
         // Keyboard states feed the same KeyFilter pipeline as virtual buttons.
-        let keyboard_enabled = !self.show_editor && !ctx.wants_keyboard_input() && focused;
+        let keyboard_enabled = !editor_open && !ctx.wants_keyboard_input() && focused;
         let mut keyboard_down = HashMap::new();
         if keyboard_enabled {
             let bindings = keyboard_bindings(dpad_orient);
@@ -1780,8 +1895,9 @@ impl eframe::App for EmulatorApp {
         self.virtual_down = virtual_now.clone();
         self.poll_input(&keyboard_down, &virtual_now);
 
-        // Profile editor modal (drawn last so it floats above panels).
+        // Profile and SD image editors (drawn last so they float above panels).
         self.show_profile_editor(ctx);
+        self.show_sd_editor(ctx);
     }
 }
 
@@ -1832,6 +1948,26 @@ pub fn run(cpu: Cpu, bus: Sc6531eBus, realtime_syst: bool) -> eframe::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sd_attach_updates_or_adds_sd_slot() {
+        let mut profile = Profile::default_stage2();
+        profile
+            .extra_bins
+            .push(("sdio".to_string(), PathBuf::from("/old.img")));
+        set_profile_sd_slot(&mut profile, Path::new("/new.img"));
+        assert_eq!(
+            profile.extra_bins,
+            vec![("sdio".to_string(), PathBuf::from("/new.img"))]
+        );
+
+        let mut fresh = Profile::default_stage2();
+        set_profile_sd_slot(&mut fresh, Path::new("/fresh.img"));
+        assert_eq!(
+            fresh.extra_bins,
+            vec![("sd".to_string(), PathBuf::from("/fresh.img"))]
+        );
+    }
 
     #[test]
     fn merge_virtual_down_handles_same_frame_clicks_without_double_press() {
