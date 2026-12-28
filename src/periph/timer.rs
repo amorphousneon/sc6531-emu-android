@@ -84,12 +84,13 @@ impl HwTimer {
             return;
         }
         let step = cycles_per_tick.max(1);
-        self.cycle_accum = self.cycle_accum.saturating_add(cycles);
-        let ticks = self.cycle_accum / step;
-        if ticks == 0 {
+        let accum = self.cycle_accum.saturating_add(cycles);
+        if accum < step {
+            self.cycle_accum = accum;
             return;
         }
-        self.cycle_accum %= step;
+        let ticks = accum / step;
+        self.cycle_accum = accum % step;
 
         if self.value > ticks {
             self.value -= ticks;
@@ -283,13 +284,19 @@ impl AonTimer {
     }
 
     /// Advance timer counters by `cycles` CPU cycles.
+    ///
+    /// The common per-instruction call passes only a few cycles, so skip the
+    /// integer divide/modulo whenever the accumulator has not reached the next
+    /// timer tick yet.
     pub fn tick(&mut self, cycles: u32) {
-        self.cycle_accum = self.cycle_accum.saturating_add(cycles);
+        let free_accum = self.cycle_accum.saturating_add(cycles);
         let step = self.cycles_per_tick.max(1);
-        let ticks = self.cycle_accum / step;
-        if ticks > 0 {
-            self.cycle_accum %= step;
+        if free_accum >= step {
+            let ticks = free_accum / step;
+            self.cycle_accum = free_accum % step;
             self.free_counter = self.free_counter.wrapping_add(ticks) & FREE_COUNTER_MASK;
+        } else {
+            self.cycle_accum = free_accum;
         }
 
         for i in 0..6 {
@@ -298,12 +305,14 @@ impl AonTimer {
         }
 
         if !self.use_realtime_syst {
-            self.syst_accum = self.syst_accum.saturating_add(cycles);
+            let syst_accum = self.syst_accum.saturating_add(cycles);
             let ms_step = self.syst_cycles_per_ms.max(1);
-            let ms_ticks = self.syst_accum / ms_step;
-            if ms_ticks > 0 {
-                self.syst_accum %= ms_step;
+            if syst_accum >= ms_step {
+                let ms_ticks = syst_accum / ms_step;
+                self.syst_accum = syst_accum % ms_step;
                 self.advance_syst_to(self.syst_ms.wrapping_add(ms_ticks));
+            } else {
+                self.syst_accum = syst_accum;
             }
         }
     }

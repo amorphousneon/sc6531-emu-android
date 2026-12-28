@@ -17,6 +17,7 @@ struct CliArgs {
     steps: u64,
     stop_pc: Option<u32>,
     dump_fb: Option<PathBuf>,
+    verbose: bool,
 }
 
 fn parse_hex_u32(s: &str) -> Result<u32, String> {
@@ -36,6 +37,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut steps: u64 = 100_000;
     let mut stop_pc: Option<u32> = None;
     let mut dump_fb: Option<PathBuf> = None;
+    let mut verbose = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -83,6 +85,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     args.next().ok_or("missing path after --dump-fb")?,
                 ));
             }
+            "--verbose" => verbose = true,
             "--help" | "-h" => {
                 eprintln!(
                     "Usage: sc6531e-emu [options]\n\
@@ -91,7 +94,7 @@ fn parse_args() -> Result<CliArgs, String> {
                      CLI overrides: [--bin <path>] [--load-addr 0x14000000] [--entry <hex>]\n\
                      \x20              [--flash <path>] [--sd <path>]\n\
                      Headless:      --headless|--recon [--bin <path>|--flash <path>] --steps <N>\n\
-                     \x20              [--stop-pc <hex>] [--dump-fb <out.ppm>]"
+                     \x20              [--stop-pc <hex>] [--dump-fb <out.ppm>] [--verbose]"
                 );
                 process::exit(0);
             }
@@ -117,6 +120,7 @@ fn parse_args() -> Result<CliArgs, String> {
         steps,
         stop_pc,
         dump_fb,
+        verbose,
     })
 }
 
@@ -261,8 +265,10 @@ fn main() {
         let mut pc_counts: HashMap<u32, u64> = HashMap::new();
         let mut cp15_ops: HashMap<(bool, u8, u8, u8, u8), (u32, u64)> = HashMap::new();
         let mut exc_hits: HashMap<(u32, u32), u64> = HashMap::new();
-        if args.recon {
-            bus.print_unhandled = false;
+        if args.verbose {
+            bus.print_unhandled = true;
+            bus.sdio.log_unhandled = true;
+            bus.debug_log = true;
         }
         for _ in 0..args.steps {
             let pc = cpu.pc();
@@ -325,10 +331,11 @@ fn main() {
             }
             bus.current_pc = pc;
             let cyc = cpu.step(&mut bus);
-            bus.tick(cyc);
+            bus.tick_deferred(cyc);
             // ARM926EJ-S WFI (MCR p15, 0, rX, c7, c0, 4) wakes on any unmasked INTC IRQ/FIQ
             // regardless of CPSR.I/F (TRM §2.3.7; ThreadX enters WFI at 0x4000_014C with I=1).
             if cpu.cp15.take_wfi() {
+                bus.flush_pending_ticks();
                 if args.bin.is_none() && bus.timer.syst_cycles_per_ms != 208_000 {
                     // Lock Stage 2 SYST_VALUE (1 kHz) to real 208 MHz clock ratio once RTOS idles.
                     bus.timer.syst_cycles_per_ms = 208_000;
@@ -344,6 +351,7 @@ fn main() {
                 break;
             }
         }
+        bus.flush_pending_ticks();
         println!(
             "Headless done: steps={executed} cycles={} PC=0x{:08X} CPSR=0x{:08X} T={} MMU={} V={} zip_decodes={} unhandled_mmio={}",
             cpu.cycles,

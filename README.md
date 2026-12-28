@@ -87,7 +87,7 @@ flowchart LR
 | `0x8100_0000..=0x8100_3FFF` | **Timers & `SYST`** | `TIM0..TIM5` (`+0x00 LOAD`, `+0x04 VALUE`, `+0x08 CTRL`, `+0x0C INT`) + `0x8100_0024` 23-bit free-running counter + `SYST` alarm (`INTC0` bits 4, 5, 6, 9, 24) |
 | `0x8200_0000..=0x8200_23FF` | **ADI / PMIC / EIC / RTC** | Indirect ADI bridge with echoed offset bits `[27:16]`, SC1161 ID `0x1161_A000`, `PWR_PROTECT` (`0x6E7F → 0x8000`), slow-clock cal, ADC (itel VBAT `3338` ≈ 4000 mV), PMIC RTC (`0x1180..=0x11B8`, `ANA_INT_RTC` bit 2), RTC spare, CODEC, PMIC EIC (`PBINT`, `INTC1` bit 4) |
 | `0x8200_3000..=0x8200_3FFF` | **AUX Analog** | R/W register backing (`aux_8200_3000`) |
-| `0x8300_0000` | **UART0** | TX bytes forwarded to `stderr` |
+| `0x8300_0000` | **UART0** | TX bytes forwarded to `stderr` when verbose logging is enabled |
 | `0x8700_0000` | **Keypad** | 5×5 matrix (`(col << 4) \| row` in `KPD_KEY_STATUS`, latched per-slot across release/`INT_CLR`), `INT_EN`/`INT_MASK`/`INT_CLR` (write-1-to-clear `INT_RAW` only, re-latching queued edges for fast repeats), automatic `INTC0` bit 12 IRQ |
 | `0x8800_0000` | **RF Cal / Control** | R/W backing with ready bits at `0x2038` (bit 0), `0x20CC` (bit 16), `0x20E0` (bits 28 & 24) |
 | `0x8900_0000` | **SIM0** | R/W register backing (`sim0_8900`) |
@@ -116,8 +116,11 @@ flowchart LR
 # Run the full test suite — 97 unit & integration tests
 cargo test --offline
 
-# Build the optimized release binary
+# Build the optimized release binary ([profile.release]: opt-level 3, thin LTO, 1 codegen unit)
 cargo build --offline --release
+
+# Optional local-only speedup: tune for the host CPU (not portable)
+RUSTFLAGS="-C target-cpu=native" cargo build --offline --release
 ```
 
 Dependencies are `eframe`/`egui` 0.27.2, `image` 0.24.9 (PNG only), `serde`, and `toml` (`serde_json` is dev-only). This workspace is developed and verified with `--offline`; if your Cargo cache is empty on a fresh clone, run `cargo fetch` once first.
@@ -196,6 +199,7 @@ Unknown slot names fail with an inline error. Optional **shell PNG overlays** ar
 | `--steps <N>` | Instruction limit for `--headless` / `--recon` (default `100000`) |
 | `--stop-pc <hex>` | Stop headless execution on hitting a PC and dump `LR`, `SP`, `r0..r3`, `CPSR` |
 | `--dump-fb <out.ppm>` | Save the final framebuffer as a binary PPM image |
+| `--verbose` | Enable UART0 TX, unhandled-MMIO, and SDIO/peripheral debug tracing (off by default) |
 
 **Examples**
 

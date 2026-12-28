@@ -250,13 +250,11 @@ impl Gc9106 {
         let h = self.fb_height;
         let count = w * h;
         out.resize(count * 4, 0);
-        for (i, &px) in self.framebuffer[..count].iter().enumerate() {
-            let (r, g, b) = rgb565_to_rgb8(px);
-            let o = i * 4;
-            out[o] = r;
-            out[o + 1] = g;
-            out[o + 2] = b;
-            out[o + 3] = 0xFF;
+        for (dst, &px) in out[..count * 4].chunks_exact_mut(4).zip(self.framebuffer[..count].iter()) {
+            dst[0] = RGB5_LUT[((px >> 11) & 0x1F) as usize];
+            dst[1] = RGB6_LUT[((px >> 5) & 0x3F) as usize];
+            dst[2] = RGB5_LUT[(px & 0x1F) as usize];
+            dst[3] = 0xFF;
         }
         (w, h)
     }
@@ -270,21 +268,36 @@ impl Gc9106 {
         write!(f, "P6\n{w} {h}\n255\n")?;
         let mut rgb = Vec::with_capacity(count * 3);
         for &px in &self.framebuffer[..count] {
-            let (r, g, b) = rgb565_to_rgb8(px);
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
+            rgb.extend_from_slice(&[
+                RGB5_LUT[((px >> 11) & 0x1F) as usize],
+                RGB6_LUT[((px >> 5) & 0x3F) as usize],
+                RGB5_LUT[(px & 0x1F) as usize],
+            ]);
         }
         f.write_all(&rgb)
     }
 }
 
+const fn build_channel_lut<const N: usize>() -> [u8; N] {
+    let mut table = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        table[i] = ((i * 255) / (N - 1)) as u8;
+        i += 1;
+    }
+    table
+}
+
+const RGB5_LUT: [u8; 32] = build_channel_lut::<32>();
+const RGB6_LUT: [u8; 64] = build_channel_lut::<64>();
+
 #[inline]
 pub fn rgb565_to_rgb8(px: u16) -> (u8, u8, u8) {
-    let r = (((px >> 11) & 0x1F) * 255 / 31) as u8;
-    let g = (((px >> 5) & 0x3F) * 255 / 63) as u8;
-    let b = ((px & 0x1F) * 255 / 31) as u8;
-    (r, g, b)
+    (
+        RGB5_LUT[((px >> 11) & 0x1F) as usize],
+        RGB6_LUT[((px >> 5) & 0x3F) as usize],
+        RGB5_LUT[(px & 0x1F) as usize],
+    )
 }
 
 /// LCM / SPI1 bridge (`0x2080_0000`) and direct command/data window (`0x6000_0000`).

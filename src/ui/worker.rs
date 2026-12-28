@@ -396,14 +396,16 @@ impl Worker {
                 let realtime = machine.realtime_syst;
                 'frame: while frame_start.elapsed() < FRAME_BUDGET && !machine.cpu.halted {
                     if realtime {
+                        machine.bus.flush_pending_ticks();
                         machine.bus.timer.sync_realtime();
                     }
                     for _ in 0..STEP_CHUNK {
                         machine.bus.current_pc = machine.cpu.pc();
                         let cyc = machine.cpu.step(&mut machine.bus);
-                        machine.bus.tick(cyc);
+                        machine.bus.tick_deferred(cyc);
                         steps += 1;
                         if machine.cpu.cp15.take_wfi() {
+                            machine.bus.flush_pending_ticks();
                             if !realtime && machine.bus.timer.syst_cycles_per_ms != 208_000 {
                                 machine.bus.timer.syst_cycles_per_ms = 208_000;
                             }
@@ -429,6 +431,7 @@ impl Worker {
                         break 'frame;
                     }
                 }
+                machine.bus.flush_pending_ticks();
             }
 
             self.stat_steps += steps;

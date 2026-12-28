@@ -185,7 +185,9 @@ impl Cpu {
         }
 
         let mmu_on = self.cp15.mmu_enabled();
-        let priv_mode = self.mode().is_privileged();
+        // Only the MMU bus needs the privilege bit; on Stage 1 (MMU off) avoid
+        // decoding CPSR mode on every instruction.
+        let priv_mode = mmu_on && (self.cpsr.raw() & Cpsr::MODE_MASK) != Mode::User.bits();
 
         let (cycles, branched, instr_pc, step_size) = if self.cpsr.t() {
             let pc = self.regs[15] & !1;

@@ -81,7 +81,7 @@ impl Sdio {
             image: None,
             backing_path: None,
             sdhc: true,
-            log_unhandled: true,
+            log_unhandled: false,
             app_cmd: false,
             seen_cmds: HashSet::new(),
             seen_offsets: HashSet::new(),
