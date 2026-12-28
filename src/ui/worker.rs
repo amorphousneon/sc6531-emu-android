@@ -6,7 +6,7 @@
 
 use super::{Orientation, auto_dpad_rotation};
 use crate::bus::{Bus, Sc6531eBus, mem_map};
-use crate::config::{BootMode, Profile};
+use crate::config::{BootMode, Profile, expand_tilde_path};
 use crate::cpu::Cpu;
 use crate::periph::adi::PMIC_INTC1_BIT;
 use crate::periph::{FB_HEIGHT, FB_WIDTH, PanelLayout};
@@ -153,13 +153,17 @@ pub fn boot_request(req: &BootRequest) -> Result<Machine, String> {
             if profile.sdboot1.is_some()
                 && let Some(second) = &profile.fpmenu_or_fpdoom
             {
-                std::fs::File::open(second).map_err(|e| {
+                let second = expand_tilde_path(second);
+                std::fs::File::open(&second).map_err(|e| {
                     format!("Cannot open {} (read-only): {e}", second.display())
                 })?;
             }
-            let primary = match (&profile.sdboot1, &profile.fpmenu_or_fpdoom) {
-                (Some(p), _) => p,
-                (None, Some(p)) => p,
+            // sdboot1 is an SRAM FDL1 payload linked for 0x4000_4000 (matching
+            // `--bin sdboot1.bin --load-addr 0x40004000`); direct fpmenu/fpdoom
+            // payloads keep the legacy PSRAM alias default.
+            let (primary, default_load_addr) = match (&profile.sdboot1, &profile.fpmenu_or_fpdoom) {
+                (Some(p), _) => (p, mem_map::NOR_FDL1_BASE),
+                (None, Some(p)) => (p, mem_map::PSRAM_ALIAS_BASE),
                 (None, None) => {
                     return Err(
                         "Stage 1: no boot payload configured (choose sdboot1 or fpmenu/fpdoom in Edit Paths)"
@@ -168,9 +172,13 @@ pub fn boot_request(req: &BootRequest) -> Result<Machine, String> {
                 }
             };
             let payload = read_readonly(primary)?;
-            let load_addr = req.load_addr.unwrap_or(mem_map::PSRAM_ALIAS_BASE);
-            bus.load_bytes(load_addr, &payload)
-                .map_err(|e| format!("loading {}: {e}", primary.display()))?;
+            let load_addr = req.load_addr.unwrap_or(default_load_addr);
+            bus.load_bytes(load_addr, &payload).map_err(|e| {
+                format!(
+                    "Stage 1 loading {} at 0x{load_addr:08X}: {e}",
+                    expand_tilde_path(primary).display()
+                )
+            })?;
             // Stage 1 payloads treat PBINT as a modifier that routes keypad
             // lookups into an empty table; start with it released.
             bus.adi.set_power_key(false);
@@ -194,7 +202,9 @@ pub fn boot_request(req: &BootRequest) -> Result<Machine, String> {
 }
 
 fn read_readonly(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| format!("Cannot read {} (read-only): {e}", path.display()))
+    let resolved = expand_tilde_path(path);
+    std::fs::read(&resolved)
+        .map_err(|e| format!("Cannot read {} (read-only): {e}", resolved.display()))
 }
 
 fn load_extras(bus: &mut Sc6531eBus, extras: &[(String, std::path::PathBuf)]) -> Result<(), String> {
@@ -203,36 +213,37 @@ fn load_extras(bus: &mut Sc6531eBus, extras: &[(String, std::path::PathBuf)]) ->
             continue;
         }
         let key = name.trim().to_ascii_lowercase();
-        let is_img = path
+        let resolved = expand_tilde_path(path);
+        let is_img = resolved
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("img"));
         if matches!(key.as_str(), "sd" | "sd_image" | "sdio" | "sdcard") || (key.is_empty() && is_img) {
             bus.sdio
-                .load_image_file(path)
-                .map_err(|e| format!("SD image {}: {e}", path.display()))?;
+                .load_image_file(&resolved)
+                .map_err(|e| format!("SD image {}: {e}", resolved.display()))?;
             continue;
         }
         if key == "nv" {
             // Optional NV asset: verify readability strictly read-only. The
             // emulator's NV/flash storage remains the in-memory NOR image.
-            std::fs::File::open(path)
-                .map_err(|e| format!("Cannot open NV file {}: {e}", path.display()))?;
+            std::fs::File::open(&resolved)
+                .map_err(|e| format!("Cannot open NV file {}: {e}", resolved.display()))?;
             continue;
         }
-        let data = read_readonly(path)?;
+        let data = read_readonly(&resolved)?;
         match key.as_str() {
             "" | "psram" | "psram_alias" | "psram_preset" | "preset" => {
                 bus.load_bytes(mem_map::PSRAM_ALIAS_BASE, &data)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                    .map_err(|e| format!("{}: {e}", resolved.display()))?;
             }
             "psram_phys" | "psram_base" => {
                 bus.load_bytes(mem_map::PSRAM_BASE, &data)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                    .map_err(|e| format!("{}: {e}", resolved.display()))?;
             }
             "sram" => {
                 bus.load_bytes(mem_map::SRAM_BASE, &data)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                    .map_err(|e| format!("{}: {e}", resolved.display()))?;
             }
             "flash" | "nor" => bus.load_flash(&data),
             other => {
@@ -241,11 +252,11 @@ fn load_extras(bus: &mut Sc6531eBus, extras: &[(String, std::path::PathBuf)]) ->
                     .and_then(|s| u32::from_str_radix(s, 16).ok())
                 {
                     bus.load_bytes(addr, &data)
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                        .map_err(|e| format!("{}: {e}", resolved.display()))?;
                 } else {
                     return Err(format!(
                         "Unknown extra bin slot '{name}' for {} (use sd, psram, sram, nv, flash, or 0xADDR)",
-                        path.display()
+                        resolved.display()
                     ));
                 }
             }
@@ -641,6 +652,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ProfileStore;
     use crate::periph::key_code;
     use std::path::PathBuf;
     use std::sync::mpsc;
@@ -674,20 +686,193 @@ mod tests {
         p1.sdboot1 = Some(sdboot.clone());
         p1.flash_bin = Some(flash.clone());
         let m1 = boot_profile(&p1).expect("stage1 boot");
-        assert_eq!(m1.cpu.pc(), mem_map::PSRAM_ALIAS_BASE);
-        assert_eq!(&m1.bus.psram[..4], &nop);
+        // sdboot1 is FDL1 linked for internal SRAM 0x4000_4000.
+        assert_eq!(m1.cpu.pc(), mem_map::NOR_FDL1_BASE);
+        let off = (mem_map::NOR_FDL1_BASE - mem_map::SRAM_BASE) as usize;
+        assert_eq!(&m1.bus.sram[off..off + 4], &nop);
         assert_eq!(&m1.bus.nor[..4], &[0xAA, 0x55, 0x12, 0x34]);
+
+        // Direct fpmenu/fpdoom payloads without sdboot1 keep the PSRAM-alias
+        // default.
+        let mut direct = Profile::default_stage1();
+        direct.fpmenu_or_fpdoom = Some(sdboot.clone());
+        let md = boot_profile(&direct).expect("direct stage1 boot");
+        assert_eq!(md.cpu.pc(), mem_map::PSRAM_ALIAS_BASE);
+        assert_eq!(&md.bus.psram[..4], &nop);
 
         let mut p2 = Profile::default_stage2();
         p2.flash_bin = Some(flash.clone());
         let m2 = boot_profile(&p2).expect("stage2 boot");
         assert_eq!(m2.cpu.pc(), mem_map::NOR_BASE);
-        assert_eq!(&m2.bus.nor[..4], &[0xAA, 0x55, 0x12, 0x34]);
+        assert_eq!(&m2.bus.nor[..4], &[0xAAu8, 0x55, 0x12, 0x34]);
 
         // Strictly read-only: files on disk are unchanged.
         assert_eq!(std::fs::read(&sdboot).unwrap(), nop);
         assert_eq!(std::fs::read(&flash).unwrap(), [0xAAu8, 0x55, 0x12, 0x34]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn toml_string(path: &Path) -> String {
+        toml::Value::String(path.to_string_lossy().into_owned()).to_string()
+    }
+
+    #[test]
+    fn stage1_profile_toml_matches_cli_boot_config() {
+        // Use the real user paths when available; otherwise synthesize tiny
+        // fixtures with the exact same Stage 1 profile layout.
+        let real_sdboot = PathBuf::from("/home/amorphn/Downloads/prebuilt/sdboot1.bin");
+        let real_fpmenu = PathBuf::from(
+            "/home/amorphn/.gemini/antigravity/scratch/fpj2me-unified-fpdoomod/fpdoom/release/sdcard/fpbin/fpmain.bin",
+        );
+        let real_flash = PathBuf::from("/home/amorphn/original_firmware_backup/flash.bin");
+        let real_sd = PathBuf::from("/home/amorphn/.local/share/sc6531e-emu/sd2.img");
+        let mut cleanup_dir: Option<PathBuf> = None;
+        let (sdboot1, fpmenu, flash, sd) = if [&real_sdboot, &real_fpmenu, &real_flash, &real_sd]
+            .iter()
+            .all(|p| p.is_file())
+        {
+            (real_sdboot, real_fpmenu, real_flash, real_sd)
+        } else {
+            let dir = temp_dir("stage1_equiv");
+            let sdboot1 = dir.join("sdboot1.bin");
+            let fpmenu = dir.join("fpmain.bin");
+            let flash = dir.join("flash.bin");
+            let sd = dir.join("sd2.img");
+            std::fs::write(&sdboot1, [0x11u8, 0x22, 0x33, 0x44]).unwrap();
+            std::fs::write(&fpmenu, [0x55u8, 0x66, 0x77, 0x88]).unwrap();
+            std::fs::write(&flash, [0xAAu8, 0xBB, 0xCC, 0xDD]).unwrap();
+            std::fs::write(&sd, [0x01u8, 0x02, 0x03, 0x04]).unwrap();
+            cleanup_dir = Some(dir.clone());
+            (sdboot1, fpmenu, flash, sd)
+        };
+
+        let toml_path = temp_dir("stage1_equiv_toml").join("profiles.toml");
+        let toml_text = format!(
+            "active = 0\n\n[[profiles]]\n\
+             name = \"Stage 1: fpdoom\"\n\
+             mode = \"Stage1BareMetal\"\n\
+             sdboot1 = {}\n\
+             fpmenu_or_fpdoom = {}\n\
+             flash_bin = {}\n\
+             extra_bins = [[\"sd\", {}]]\n\
+             realtime_syst = true\n\
+             show_body = true\n",
+            toml_string(&sdboot1),
+            toml_string(&fpmenu),
+            toml_string(&flash),
+            toml_string(&sd),
+        );
+        std::fs::write(&toml_path, toml_text).unwrap();
+        let store = ProfileStore::load(&toml_path).expect("parse profiles.toml");
+        let profile = store.profiles[0].clone();
+
+        // CLI path: `--bin sdboot1.bin --load-addr 0x40004000 --flash ... --sd ...`
+        let mut cli_profile = Profile::default_stage1();
+        cli_profile.name = "CLI: sdboot1.bin".to_string();
+        cli_profile.fpmenu_or_fpdoom = Some(sdboot1.clone());
+        cli_profile.flash_bin = Some(flash.clone());
+        cli_profile.extra_bins.push(("sd".to_string(), sd.clone()));
+        let cli_req = BootRequest {
+            profile: cli_profile,
+            load_addr: Some(0x4000_4000),
+            entry: Some(0x4000_4000),
+        };
+
+        let m_profile = boot_request(&BootRequest::from_profile(profile)).expect("profile boot");
+        let m_cli = boot_request(&cli_req).expect("cli boot");
+
+        // Same load address, entry PC, and SRAM payload.
+        assert_eq!(m_profile.cpu.pc(), mem_map::NOR_FDL1_BASE);
+        assert_eq!(m_profile.cpu.pc(), m_cli.cpu.pc());
+        assert_eq!(m_profile.realtime_syst, m_cli.realtime_syst);
+        let sram_off = (mem_map::NOR_FDL1_BASE - mem_map::SRAM_BASE) as usize;
+        let payload = std::fs::read(&sdboot1).unwrap();
+        let end = sram_off + payload.len();
+        assert_eq!(&m_profile.bus.sram[sram_off..end], payload.as_slice());
+        assert_eq!(&m_cli.bus.sram[sram_off..end], payload.as_slice());
+        assert_eq!(m_profile.bus.sram, m_cli.bus.sram);
+
+        // Same flash attachment (NOR contents).
+        let flash_bytes = std::fs::read(&flash).unwrap();
+        let n = flash_bytes.len().min(mem_map::NOR_SIZE);
+        assert_eq!(&m_profile.bus.nor[..n], &flash_bytes[..n]);
+        assert_eq!(m_profile.bus.nor, m_cli.bus.nor);
+
+        // Same SD attachment (slot `sd` vs `--sd`, backing path + image bytes).
+        let expected_sd = expand_tilde_path(&sd);
+        assert!(m_profile.bus.sdio.has_card());
+        assert_eq!(
+            m_profile.bus.sdio.backing_path.as_deref(),
+            Some(expected_sd.as_path())
+        );
+        assert_eq!(m_profile.bus.sdio.backing_path, m_cli.bus.sdio.backing_path);
+        assert_eq!(m_profile.bus.sdio.image, m_cli.bus.sdio.image);
+
+        if let Some(dir) = cleanup_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = std::fs::remove_dir_all(toml_path.parent().unwrap());
+    }
+
+    #[test]
+    fn stage1_sdboot1_boots_with_or_without_fpmenu_reference() {
+        let dir = temp_dir("stage1_fpmenu");
+        let sdboot = dir.join("sdboot1.bin");
+        let fpmenu = dir.join("fpmain.bin");
+        let sd = dir.join("sd.img");
+        let payload = [0xDEu8, 0xAD, 0xBE, 0xEF];
+        std::fs::write(&sdboot, payload).unwrap();
+        std::fs::write(&fpmenu, [1u8, 2, 3, 4]).unwrap();
+        std::fs::write(&sd, [5u8, 6, 7, 8]).unwrap();
+
+        for second in [None, Some(fpmenu.clone())] {
+            let mut profile = Profile::default_stage1();
+            profile.sdboot1 = Some(sdboot.clone());
+            profile.fpmenu_or_fpdoom = second;
+            profile
+                .extra_bins
+                .push(("sd".to_string(), sd.clone()));
+            let machine = boot_profile(&profile).expect("stage1 boot");
+            assert_eq!(machine.cpu.pc(), mem_map::NOR_FDL1_BASE);
+            let off = (mem_map::NOR_FDL1_BASE - mem_map::SRAM_BASE) as usize;
+            assert_eq!(&machine.bus.sram[off..off + payload.len()], &payload);
+            assert!(machine.bus.sdio.has_card());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_publishes_stage1_boot_failure() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Mutex::new(FramePacket::default()));
+        let mut profile = Profile::default_stage1();
+        profile.sdboot1 = Some(PathBuf::from("/definitely/missing/sdboot1.bin"));
+        let handle = spawn_worker(
+            egui::Context::default(),
+            rx,
+            shared.clone(),
+            WorkerStart::Request(BootRequest::from_profile(profile)),
+        )
+        .expect("spawn");
+        let start = Instant::now();
+        let mut seen_error = None;
+        while start.elapsed() < Duration::from_secs(2) {
+            let g = shared.lock().unwrap();
+            if let Some(err) = &g.error {
+                seen_error = Some(err.clone());
+                break;
+            }
+            drop(g);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tx.send(WorkerCommand::Shutdown).unwrap();
+        handle.join().expect("join");
+        let err = seen_error.expect("Stage 1 boot failure must reach FramePacket.error");
+        assert!(err.contains("sdboot1") || err.contains("read-only"), "{err}");
+        {
+            let g = shared.lock().unwrap();
+            assert!(!g.booted);
+        }
     }
 
     fn boot_err(profile: &Profile) -> String {

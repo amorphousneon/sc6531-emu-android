@@ -180,6 +180,27 @@ pub fn assets_dir() -> PathBuf {
     config_dir().join("assets")
 }
 
+/// Expand a leading `~/` (or bare `~`) against `$HOME` for profile paths.
+///
+/// Profiles are often hand-edited with shell-style paths; boot and validation
+/// must resolve those to the same path the shell would pass to CLI flags.
+pub fn expand_tilde_path(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if text == "~" {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| path.to_path_buf());
+    }
+    if let Some(rest) = text.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    path.to_path_buf()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +261,24 @@ mod tests {
         assert!(warning.is_none());
         assert_eq!(reloaded, store);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn leading_tilde_profile_paths_expand_with_home() {
+        if let Some(home) = std::env::var_os("HOME") {
+            assert_eq!(expand_tilde_path(Path::new("~")), PathBuf::from(&home));
+            assert_eq!(
+                expand_tilde_path(Path::new("~/.local/share/sc6531e-emu/sd2.img")),
+                PathBuf::from(&home).join(".local/share/sc6531e-emu/sd2.img")
+            );
+        }
+        assert_eq!(
+            expand_tilde_path(Path::new("/tmp/sdboot1.bin")),
+            PathBuf::from("/tmp/sdboot1.bin")
+        );
+        assert_eq!(
+            expand_tilde_path(Path::new("relative/fp.bin")),
+            PathBuf::from("relative/fp.bin")
+        );
     }
 }

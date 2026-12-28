@@ -338,3 +338,33 @@ Disassembling `0x0827_32A0..0x0827_3354`, `0x0807_522E`/`0x0807_5254`, and the S
   - `cargo check --offline` clean; `cargo build --offline --release` clean; **`cargo test --offline` 81/81 passed** (`24` lib, `10` `armv5te`, `46` `sc6531e_bus`, `1` `single_step`), `0` warnings.
   - Tests include profile round-trip/init, worker read-only boot/reboot/key events, metadata-publish pixel preservation, virtual button hold/release after drag-off, and same-frame click bridging.
   - Manual smoke launches of no-arg (default `profiles.toml` creation) and `--flash` Stage 2 GUI exit cleanly on timeout with no panics; temporary diagnostics/config artifacts removed.
+
+
+### 33. Matte-Graphite Desktop UI, Rotated Handset Rendering & SD Editor Table
+- **Theme system (`src/ui/theme.rs`):** centralized matte-graphite tokens (`#111317` canvas, `#171A20` panels, `#20242C` cards, `#3B82F6` accent, rounded 8/6 px controls/cards, tinted info/success/warning/error banners, cards, pills, badges, primary/danger buttons) and applied once at GUI startup, keeping all desktop surfaces visually consistent without adding crates.
+- **Toolbar / status / profile editor (`src/ui/mod.rs`):**
+  - Rebuilt the toolbar into two wrapping rows: profile switcher, **Edit Paths…**, **SD Image…**, Pause/Resume, Reset, **Body: ON/OFF**; second row **Rotate**, **Layout**, **KeyRot**, **Keys**.
+  - Added a slim monospace status bar below the canvas with `MIPS · FPS · PC · Key · profile/CLI` telemetry, truncation + full hover tooltip, and inline key hints on wide windows.
+  - Reworked the profile editor into a sidebar list with `S1`/`S2` badges and card-grouped Profile / Paths / Extra Bins / Options sections, inline file status badges, and tinted inline error/warning/info banners. **Body: ON/OFF** persistence uses the profile editor's `Show phone body` option for CLI-override launches.
+- **Rotated `itel it2163` shell (`src/ui/body.rs`):**
+  - Procedural shell upgraded to layered matte-graphite/gunmetal construction: rim bevel, recessed earpiece slot, smoked-glass LCD bezel, sculpted D-pad ring/OK dome, dark slate Soft/Call/End keys with vector handset icons, sculpted 3×4 keypad with dim T9 sub-labels, hover/press lighting, glass specular gradients, and pressed-key 1 px down-shift + inner accent glow.
+  - Introduced `BodyTransform` as the single logical-to-screen transform shared by shell painter, LCD cutout, labels, and virtual-key hitboxes so `F2` rotation rotates the complete handset coherently while legends stay upright and fitted inside rotated keycaps.
+  - LCD mesh UVs now use the inverse orientation mapping (`lcd_uv_for_source_point`) so the source framebuffer stays upright and keeps its source aspect ratio inside the rotated screen cutout; body-off mode remains centered/aspect-preserved with nearest-neighbor scaling.
+  - Added tests `lcd_mesh_uvs_keep_source_upright_for_all_orientations` and `rotated_body_hitboxes_follow_shared_transform`.
+- **SD Image Editor layout (`src/ui/sd_editor.rs`):**
+  - Added card-framed layout with a bounded horizontal breadcrumb strip (clickable pills, deep paths never widen the window), stable default/min window size (`760×540` / `660×480`), explorer-style scrolling table (`Name`, `Type`, `Size`, `Origin`, `Actions`) with alternating rows, hover highlight, folder/file icons, recursive sizes, and dashed drop-zone callouts for empty folders or active drag.
+  - Pinned tinted status banner + fixed footer (**Close**, **Package**, **Package & Attach to Profile (sd)**); added `sd_editor_window_width_stays_stable` regression test.
+- **Verification:** `97/97` tests passing (`40` lib, `10` `armv5te`, `46` `sc6531e_bus`, `1` `single_step`), `0` warnings; prior keypad/SD editor/packaging guarantees preserved.
+
+### 34. Stage 1 GUI Profile Boot Parity with CLI `sdboot1` & Tilde Paths
+- **Root cause:** the CLI path passed `--load-addr 0x40004000` and entered `sdboot1.bin` there, placing the SRAM-linked FDL1 payload at internal SRAM `0x4000_4000`. The GUI Stage 1 worker path ignored the payload role and always defaulted Stage 1 to `mem_map::PSRAM_ALIAS_BASE` (`0x1400_0000`), so `sdboot1` executed from the wrong linked address and silently stalled.
+- **Fix (`src/ui/worker.rs`):**
+  - When `sdboot1` is configured, load/enter at `mem_map::NOR_FDL1_BASE` (`0x4000_4000`); direct `fpmenu_or_fpdoom` profiles without `sdboot1` keep the legacy PSRAM-alias default (`0x1400_0000`). Explicit `BootRequest` `--load-addr`/`--entry` overrides still win.
+  - `fpmenu_or_fpdoom` remains optional validation/direct-boot metadata; `sdboot1` chains `fpmenu` from the SD image whether it is set or empty.
+  - Stage 1 load failures now return descriptive errors with resolved path and load address, flowing through `FramePacket.error` to the inline UI boot-error banner.
+- **Path handling (`src/config/profiles.rs`, `src/ui/mod.rs`, `src/ui/worker.rs`):**
+  - Added shared `config::expand_tilde_path` for leading `~/` and bare `~`, applied to boot loading, read-only validation, status badges, and native dialog start directories without rewriting stored TOML paths.
+  - Confirmed SD slot `sd`/aliases use the same `Sdio::load_image_file` path as CLI `--sd`; flash loads read-only as NOR before extras.
+- **Tests:** added `stage1_profile_toml_matches_cli_boot_config` (parsed Stage 1 `profiles.toml` vs CLI `--bin sdboot1.bin --load-addr 0x40004000 --flash … --sd …` asserts identical load address, entry PC, SRAM payload, NOR contents, and SD backing path/image bytes), `stage1_sdboot1_boots_with_or_without_fpmenu_reference`, `worker_publishes_stage1_boot_failure`, and `leading_tilde_profile_paths_expand_with_home`; updated Stage 1 boot expectations to internal SRAM `0x4000_4000`.
+- **Docs:** corrected README Stage 1 `0x4000_4000` default and added `--load-addr 0x40004000` to the CLI example.
+- **Verification:** `cargo check --offline --all-targets` clean, `cargo test --offline` `97/97` passed, `cargo build --offline --release` clean, `git diff --check` clean. No changes to `src/periph/*`, `src/cpu/*`, `src/bus/*`, `flash.bin`, or the user's `profiles.toml`.

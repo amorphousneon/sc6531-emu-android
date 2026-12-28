@@ -7,15 +7,21 @@
 pub mod body;
 pub mod dialogs;
 pub mod sd_editor;
+pub mod theme;
 pub mod worker;
 
 use crate::bus::Sc6531eBus;
-use crate::config::{BootMode, Profile, ProfileStore, assets_dir, profiles_path};
+use crate::config::{
+    BootMode, Profile, ProfileStore, assets_dir, expand_tilde_path, profiles_path,
+};
 use crate::cpu::Cpu;
 use crate::periph::{FB_HEIGHT, FB_WIDTH, Keypad, PanelLayout, key_code};
 use body::{BODY_KEY_CODES, KEY_POWER, ShellOverlay};
 use dialogs::DialogResult;
 use eframe::egui;
+use eframe::egui::{
+    Align2, FontFamily, FontId, Layout, Rect, RichText, Rounding, Sense, Stroke, Vec2,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -392,14 +398,15 @@ fn keyboard_bindings(dpad_orient: Orientation) -> [(egui::Key, u8); 21] {
 }
 
 fn check_readable_file(label: &str, path: &Path) -> Result<(), String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("{label} {} is missing/unreadable: {e}", path.display()))?;
+    let resolved = expand_tilde_path(path);
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|e| format!("{label} {} is missing/unreadable: {e}", resolved.display()))?;
     if !meta.is_file() {
-        return Err(format!("{label} {} is not a file", path.display()));
+        return Err(format!("{label} {} is not a file", resolved.display()));
     }
-    std::fs::File::open(path)
+    std::fs::File::open(&resolved)
         .map(|_| ())
-        .map_err(|e| format!("{label} {} is unreadable: {e}", path.display()))
+        .map_err(|e| format!("{label} {} is unreadable: {e}", resolved.display()))
 }
 
 fn validate_profile_paths(profile: &Profile) -> Result<(), String> {
@@ -553,6 +560,7 @@ pub struct EmulatorApp {
     overlay: ShellOverlay,
     overlay_error: Option<String>,
     last_focused: bool,
+    theme_applied: bool,
 }
 
 impl EmulatorApp {
@@ -651,6 +659,7 @@ impl EmulatorApp {
             overlay: ShellOverlay::new(),
             overlay_error: None,
             last_focused: true,
+            theme_applied: false,
         }
     }
 
@@ -932,7 +941,8 @@ impl EmulatorApp {
             },
             None => None,
         };
-        let start_dir = start_path.and_then(|p| p.parent().map(Path::to_path_buf));
+        let start_dir =
+            start_path.and_then(|p| expand_tilde_path(&p).parent().map(Path::to_path_buf));
         let rx = dialogs::pick_bin_file_async(ctx.clone(), start_dir);
         self.pending_dialog = Some(PendingDialog {
             rx,
@@ -1158,16 +1168,17 @@ impl EmulatorApp {
         let editor_error = self.editor_error.clone();
         let frame_error = self.frame_error.clone();
         let notice = self.notice.clone();
+        let has_banner = dialog_open
+            || editor_error.is_some()
+            || frame_error.is_some()
+            || notice.is_some();
 
         egui::Window::new("Edit Profiles & Paths")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .min_width(500.0)
-            .max_width(760.0)
-            .default_width(600.0)
-            .default_height(620.0)
-            .max_height(740.0)
+            .default_size([760.0, 560.0])
+            .min_size([680.0, 460.0])
             .show(ctx, |ui| {
                 let draft = &mut self.draft_store;
                 if draft.profiles.is_empty() {
@@ -1175,236 +1186,379 @@ impl EmulatorApp {
                 }
                 selected = selected.min(draft.profiles.len() - 1);
 
-                egui::ScrollArea::vertical()
-                    .id_source("profile_editor_scroll")
-                    .max_height(510.0)
-                    .show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            ui.vertical(|ui| {
-                                ui.set_min_width(150.0);
-                                ui.set_max_width(150.0);
-                                ui.strong("Profiles");
+                let footer_h = if has_banner { 168.0 } else { 108.0 };
+                let footer_gap = 8.0;
+                let body_h =
+                    (ui.available_height() - footer_h - footer_gap).max(180.0);
+
+                ui.horizontal_top(|ui| {
+                    // Left sidebar: profile list with compact S1/S2 badges and
+                    // grouped Add/Duplicate plus a separate danger Delete.
+                    ui.vertical(|ui| {
+                        ui.set_width(184.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("PROFILES")
+                                    .size(11.0)
+                                    .color(theme::MUTED)
+                                    .strong(),
+                            )
+                            .selectable(false),
+                        );
+                        let list_h = (body_h - 154.0).max(64.0);
+                        egui::ScrollArea::vertical()
+                            .id_source("profile_editor_sidebar")
+                            .max_height(list_h)
+                            .min_scrolled_height(list_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 4.0;
                                 for (idx, p) in draft.profiles.iter().enumerate() {
-                                    let tag = match p.mode {
-                                        BootMode::Stage1BareMetal => "S1",
-                                        BootMode::Stage2Mocor => "S2",
-                                    };
-                                    if ui
-                                        .selectable_label(
-                                            idx == selected,
-                                            format!("{}  [{}]", p.name, tag),
-                                        )
-                                        .clicked()
-                                    {
+                                    if profile_list_row(
+                                        ui,
+                                        &p.name,
+                                        p.mode,
+                                        idx == selected,
+                                    ) {
                                         selected = idx;
                                     }
                                 }
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
+                            });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!dialog_open, egui::Button::new("Add"))
+                                .clicked()
+                            {
+                                let mut p = Profile::default_stage2();
+                                p.name = format!("New Profile {}", draft.profiles.len() + 1);
+                                draft.profiles.push(p);
+                                selected = draft.profiles.len() - 1;
+                            }
+                            if ui
+                                .add_enabled(!dialog_open, egui::Button::new("Duplicate"))
+                                .clicked()
+                                && let Some(src) = draft.profiles.get(selected).cloned()
+                            {
+                                let mut copy = src;
+                                copy.name = format!("{} Copy", copy.name);
+                                draft.profiles.push(copy);
+                                selected = draft.profiles.len() - 1;
+                            }
+                        });
+                        ui.add_space(2.0);
+                        let can_delete = draft.profiles.len() > 1 && !dialog_open;
+                        let delete_clicked = ui
+                            .add_enabled_ui(can_delete, |ui| {
+                                theme::danger_button(ui, "Delete")
+                            })
+                            .inner
+                            .clicked();
+                        if delete_clicked {
+                            draft.profiles.remove(selected);
+                            selected = selected.min(draft.profiles.len() - 1);
+                        }
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Click a profile to select it.\nRename with the Name field.",
+                                )
+                                .small()
+                                .color(theme::MUTED),
+                            )
+                            .wrap(true)
+                            .selectable(false),
+                        );
+                    });
+
+                    // Hairline column divider.
+                    let (divider, _) =
+                        ui.allocate_exact_size(Vec2::new(1.0, body_h), Sense::hover());
+                    ui.painter().vline(
+                        divider.center().x,
+                        divider.y_range(),
+                        Stroke::new(1.0_f32, theme::BORDER),
+                    );
+                    ui.add_space(4.0);
+
+                    // Right pane: separately scrollable cards.
+                    let right_w = ui.available_width().max(240.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(right_w);
+                        egui::ScrollArea::vertical()
+                            .id_source("profile_editor_scroll")
+                            .max_height(body_h)
+                            .min_scrolled_height(body_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                let selected_now = selected;
+                                if let Some(profile) =
+                                    draft.profiles.get_mut(selected_now)
+                                {
+                                    theme::section_card(ui, "Profile", |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new("Name")
+                                                        .color(theme::MUTED),
+                                                )
+                                                .selectable(false),
+                                            );
+                                            let field_w = ui.available_width().max(120.0);
+                                            let resp = ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut profile.name,
+                                                )
+                                                .desired_width(field_w)
+                                                .hint_text("Profile name"),
+                                            );
+                                            if !profile.name.is_empty() {
+                                                let _ = resp.on_hover_text(&profile.name);
+                                            }
+                                        });
+                                        ui.add_space(2.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new("Boot mode")
+                                                        .color(theme::MUTED),
+                                                )
+                                                .selectable(false),
+                                            );
+                                            if theme::pill_toggle(
+                                                ui,
+                                                "Stage 1 · Bare Metal",
+                                                profile.mode == BootMode::Stage1BareMetal,
+                                            )
+                                            .clicked()
+                                            {
+                                                profile.mode = BootMode::Stage1BareMetal;
+                                            }
+                                            if theme::pill_toggle(
+                                                ui,
+                                                "Stage 2 · MOCOR",
+                                                profile.mode == BootMode::Stage2Mocor,
+                                            )
+                                            .clicked()
+                                            {
+                                                profile.mode = BootMode::Stage2Mocor;
+                                            }
+                                        });
+                                    });
+
+                                    ui.add_space(8.0);
+                                    theme::section_card(
+                                        ui,
+                                        "Binary Paths (read-only)",
+                                        |ui| {
+                                            if opt_path_row(
+                                                ui,
+                                                "sdboot1",
+                                                &mut profile.sdboot1,
+                                            ) {
+                                                dialog_request =
+                                                    Some((selected_now, PathSlot::Sdboot1));
+                                            }
+                                            ui.add_space(2.0);
+                                            if opt_path_row(
+                                                ui,
+                                                "fpmenu / fpdoom",
+                                                &mut profile.fpmenu_or_fpdoom,
+                                            ) {
+                                                dialog_request =
+                                                    Some((selected_now, PathSlot::Fpmenu));
+                                            }
+                                            ui.add_space(2.0);
+                                            if opt_path_row(
+                                                ui,
+                                                "flash_bin",
+                                                &mut profile.flash_bin,
+                                            ) {
+                                                dialog_request =
+                                                    Some((selected_now, PathSlot::Flash));
+                                            }
+                                        },
+                                    );
+
+                                    ui.add_space(8.0);
+                                    theme::section_card(ui, "Extra Bins", |ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !dialog_open,
+                                                    egui::Button::new("+ Add Extra Bin"),
+                                                )
+                                                .clicked()
+                                            {
+                                                profile.extra_bins.push((
+                                                    "psram".to_string(),
+                                                    PathBuf::new(),
+                                                ));
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(
+                                                    egui::Align::Center,
+                                                ),
+                                                |ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !dialog_open,
+                                                            egui::Button::new(
+                                                                "SD Image Editor…",
+                                                            ),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Create/edit a FAT32 SD image and attach it as extra bin slot sd",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        open_sd_editor = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "Valid slots: sd, psram, sram, nv, flash, or hex 0xADDR",
+                                                )
+                                                .small()
+                                                .color(theme::MUTED),
+                                            )
+                                            .wrap(true)
+                                            .selectable(false),
+                                        );
+                                        if profile.extra_bins.is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "No extra bins configured.",
+                                                    )
+                                                    .small()
+                                                    .color(theme::MUTED),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        }
+                                        for (i, (slot_name, slot_path)) in
+                                            profile.extra_bins.iter_mut().enumerate()
+                                        {
+                                            ui.add_space(4.0);
+                                            let (browse, remove) =
+                                                extra_bin_row(ui, slot_name, slot_path);
+                                            if browse {
+                                                dialog_request = Some((
+                                                    selected_now,
+                                                    PathSlot::Extra(i),
+                                                ));
+                                            }
+                                            if remove && !dialog_open {
+                                                remove_extra = Some((selected_now, i));
+                                            }
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+                                    theme::section_card(ui, "Options", |ui| {
+                                        ui.checkbox(
+                                            &mut profile.realtime_syst,
+                                            "Realtime SYST (wall-clock 1 kHz timer)",
+                                        );
+                                        ui.checkbox(&mut profile.show_body, "Show phone body");
+                                    });
+                                }
+                            });
+                    });
+                });
+
+                if let Some((prof_idx, extra_idx)) = remove_extra
+                    && let Some(p) = draft.profiles.get_mut(prof_idx)
+                    && extra_idx < p.extra_bins.len()
+                {
+                    p.extra_bins.remove(extra_idx);
+                }
+
+                // Fixed footer outside the scrolling detail pane.
+                ui.add_space(footer_gap);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), footer_h),
+                    Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.separator();
+                        let _ = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(format!("Config file: {config_display}"))
+                                        .small()
+                                        .color(theme::MUTED),
+                                )
+                                .truncate(true)
+                                .selectable(false),
+                            )
+                            .on_hover_text(config_display.clone());
+                        let overlay_text = format!(
+                            "Optional shell PNG overlay: {}",
+                            overlay_hint.display()
+                        );
+                        let _ = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(&overlay_text)
+                                        .small()
+                                        .color(theme::MUTED),
+                                )
+                                .truncate(true)
+                                .selectable(false),
+                            )
+                            .on_hover_text(overlay_text);
+                        if dialog_open {
+                            let _ = theme::info_banner(
+                                ui,
+                                "Waiting for native file dialog…",
+                            );
+                        }
+                        if let Some(err) = &editor_error {
+                            let _ = theme::error_banner(ui, err);
+                        } else if let Some(err) = &frame_error {
+                            let _ = theme::error_banner(ui, &format!("Boot error: {err}"));
+                        } else if let Some(msg) = &notice {
+                            let _ = theme::warning_banner(ui, msg);
+                        }
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Close").clicked() {
+                                close_window = true;
+                            }
+                            ui.with_layout(
+                                Layout::right_to_left(egui::Align::Center),
+                                |ui| {
                                     if ui
-                                        .add_enabled(!dialog_open, egui::Button::new("Add"))
+                                        .add_enabled_ui(!dialog_open, |ui| {
+                                            theme::primary_button(ui, "Save & Reboot")
+                                        })
+                                        .inner
                                         .clicked()
                                     {
-                                        let mut p = Profile::default_stage2();
-                                        p.name =
-                                            format!("New Profile {}", draft.profiles.len() + 1);
-                                        draft.profiles.push(p);
-                                        selected = draft.profiles.len() - 1;
+                                        action_save_reboot = true;
                                     }
                                     if ui
                                         .add_enabled(
                                             !dialog_open,
-                                            egui::Button::new("Duplicate"),
+                                            egui::Button::new("Save"),
                                         )
                                         .clicked()
-                                        && let Some(src) = draft.profiles.get(selected).cloned()
                                     {
-                                        let mut copy = src;
-                                        copy.name = format!("{} Copy", copy.name);
-                                        draft.profiles.push(copy);
-                                        selected = draft.profiles.len() - 1;
+                                        action_save = true;
                                     }
-                                    let can_delete =
-                                        draft.profiles.len() > 1 && !dialog_open;
-                                    if ui
-                                        .add_enabled(can_delete, egui::Button::new("Delete"))
-                                        .clicked()
-                                    {
-                                        draft.profiles.remove(selected);
-                                        selected = selected.min(draft.profiles.len() - 1);
-                                    }
-                                });
-                                ui.small("Rename with the Name field.");
-                            });
-
-                            ui.separator();
-
-                            let right_w = (ui.available_width() - 4.0).max(260.0);
-                            ui.vertical(|ui| {
-                                ui.set_min_width(right_w);
-                                ui.set_max_width(right_w);
-                                let selected_now = selected;
-                                if let Some(profile) = draft.profiles.get_mut(selected_now) {
-                                    ui.horizontal(|ui| {
-                                        ui.label("Name:");
-                                        let field_w =
-                                            (ui.available_width() - 8.0).max(120.0);
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut profile.name)
-                                                .desired_width(field_w),
-                                        );
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label("Mode:");
-                                        ui.radio_value(
-                                            &mut profile.mode,
-                                            BootMode::Stage1BareMetal,
-                                            "Stage 1: Bare Metal",
-                                        );
-                                        ui.radio_value(
-                                            &mut profile.mode,
-                                            BootMode::Stage2Mocor,
-                                            "Stage 2: MOCOR",
-                                        );
-                                    });
-                                    ui.add_space(6.0);
-                                    ui.strong("Binary paths (strictly read-only)");
-                                    if opt_path_row(
-                                        ui,
-                                        "sdboot1:",
-                                        &mut profile.sdboot1,
-                                    ) {
-                                        dialog_request =
-                                            Some((selected_now, PathSlot::Sdboot1));
-                                    }
-                                    if opt_path_row(
-                                        ui,
-                                        "fpmenu / fpdoom:",
-                                        &mut profile.fpmenu_or_fpdoom,
-                                    ) {
-                                        dialog_request =
-                                            Some((selected_now, PathSlot::Fpmenu));
-                                    }
-                                    if opt_path_row(
-                                        ui,
-                                        "flash_bin:",
-                                        &mut profile.flash_bin,
-                                    ) {
-                                        dialog_request =
-                                            Some((selected_now, PathSlot::Flash));
-                                    }
-
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.strong("Extra bins");
-                                        if ui
-                                            .add_enabled(
-                                                !dialog_open,
-                                                egui::Button::new("+ Add Extra Bin"),
-                                            )
-                                            .clicked()
-                                        {
-                                            profile.extra_bins.push((
-                                                "psram".to_string(),
-                                                PathBuf::new(),
-                                            ));
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                !dialog_open,
-                                                egui::Button::new("SD Image Editor…"),
-                                            )
-                                            .on_hover_text(
-                                                "Create/edit a FAT32 SD image and attach it as extra bin slot sd",
-                                            )
-                                            .clicked()
-                                        {
-                                            open_sd_editor = true;
-                                        }
-                                    });
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(
-                                                "slot: sd, psram, sram, nv, flash, or 0xADDR",
-                                            )
-                                            .small(),
-                                        )
-                                        .wrap(true),
-                                    );
-                                    for (i, (slot_name, slot_path)) in
-                                        profile.extra_bins.iter_mut().enumerate()
-                                    {
-                                        let (browse, remove) =
-                                            extra_bin_row(ui, slot_name, slot_path);
-                                        if browse {
-                                            dialog_request =
-                                                Some((selected_now, PathSlot::Extra(i)));
-                                        }
-                                        if remove && !dialog_open {
-                                            remove_extra = Some((selected_now, i));
-                                        }
-                                    }
-                                    ui.add_space(6.0);
-                                    ui.checkbox(
-                                        &mut profile.realtime_syst,
-                                        "Realtime SYST (wall-clock 1 kHz timer)",
-                                    );
-                                    ui.checkbox(
-                                        &mut profile.show_body,
-                                        "Show itel it2163 body",
-                                    );
-                                }
-                            });
+                                },
+                            );
                         });
-
-                        if let Some((prof_idx, extra_idx)) = remove_extra
-                            && let Some(p) = draft.profiles.get_mut(prof_idx)
-                            && extra_idx < p.extra_bins.len()
-                        {
-                            p.extra_bins.remove(extra_idx);
-                        }
-                    });
-
-                ui.separator();
-                ui.small(format!("Config file: {config_display}"));
-                ui.small(format!(
-                    "Optional shell PNG overlay: {}",
-                    overlay_hint.display()
-                ));
-                if dialog_open {
-                    ui.small("Waiting for native file dialog…");
-                }
-                if let Some(err) = &editor_error {
-                    ui.colored_label(egui::Color32::from_rgb(240, 110, 100), err);
-                } else if let Some(err) = &frame_error {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(240, 110, 100),
-                        format!("Boot error: {err}"),
-                    );
-                } else if let Some(msg) = &notice {
-                    ui.colored_label(egui::Color32::from_rgb(235, 180, 90), msg);
-                }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!dialog_open, egui::Button::new("Save"))
-                        .clicked()
-                    {
-                        action_save = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            !dialog_open,
-                            egui::Button::new("Save & Reboot"),
-                        )
-                        .clicked()
-                    {
-                        action_save_reboot = true;
-                    }
-                    if ui.button("Close").clicked() {
-                        close_window = true;
-                    }
-                });
+                    },
+                );
             });
 
         self.editor_selected = selected;
@@ -1445,71 +1599,177 @@ impl EmulatorApp {
     }
 }
 
-impl Drop for EmulatorApp {
-    fn drop(&mut self) {
-        if let Some(tx) = self.worker_tx.take() {
-            let _ = tx.send(WorkerCommand::Shutdown);
-        }
-        if let Some(handle) = self.worker_handle.take() {
-            let _ = handle.join();
-        }
+fn profile_list_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    mode: BootMode,
+    selected: bool,
+) -> bool {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let fill = if selected {
+        egui::Color32::from_rgba_unmultiplied(0x3B, 0x82, 0xF6, 0x30)
+    } else if response.hovered() {
+        theme::HOVER
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::new(1.0_f32, theme::PRIMARY)
+    } else {
+        Stroke::new(0.0_f32, egui::Color32::TRANSPARENT)
+    };
+    let (tag, badge_fg, badge_bg) = match mode {
+        BootMode::Stage1BareMetal => ("S1", theme::BADGE_INFO_FG, theme::BADGE_INFO_BG),
+        BootMode::Stage2Mocor => ("S2", theme::BADGE_OK_FG, theme::BADGE_OK_BG),
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect(rect, Rounding::same(6.0), fill, stroke);
+    let badge_rect = Rect::from_min_size(
+        rect.min + Vec2::new(7.0, (rect.height() - 18.0) * 0.5),
+        Vec2::new(28.0, 18.0),
+    );
+    painter.rect_filled(badge_rect, Rounding::same(4.0), badge_bg);
+    painter.text(
+        badge_rect.center(),
+        Align2::CENTER_CENTER,
+        tag,
+        FontId::new(10.0, FontFamily::Proportional),
+        badge_fg,
+    );
+    let text_color = if selected {
+        theme::TEXT
+    } else {
+        egui::Color32::from_rgb(0xC9, 0xD0, 0xDC)
+    };
+    painter.text(
+        egui::pos2(badge_rect.max.x + 8.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::new(13.0, FontFamily::Proportional),
+        text_color,
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    let response = response.on_hover_text(name);
+    response.clicked()
 }
 
-fn show_file_status(ui: &mut egui::Ui, path: &Path) {
-    match std::fs::metadata(path) {
+fn file_status_badge(ui: &mut egui::Ui, path: Option<&Path>) {
+    let Some(path) = path else {
+        let resp = theme::badge(
+            ui,
+            "not set",
+            theme::BADGE_NEUTRAL_FG,
+            theme::BADGE_NEUTRAL_BG,
+        );
+        let _ = resp.on_hover_text("No path configured");
+        return;
+    };
+    let resolved = expand_tilde_path(path);
+    match std::fs::metadata(&resolved) {
         Ok(meta) if meta.is_file() => {
-            if std::fs::File::open(path).is_ok() {
-                ui.colored_label(egui::Color32::from_rgb(120, 195, 130), "ok");
+            if std::fs::File::open(&resolved).is_ok() {
+                let resp = theme::badge(
+                    ui,
+                    "ok",
+                    theme::BADGE_OK_FG,
+                    theme::BADGE_OK_BG,
+                );
+                let _ = resp.on_hover_text(format!("Readable: {}", resolved.display()));
             } else {
-                ui.colored_label(egui::Color32::from_rgb(240, 110, 100), "unreadable");
+                let resp = theme::badge(
+                    ui,
+                    "unreadable",
+                    theme::BADGE_ERROR_FG,
+                    theme::BADGE_ERROR_BG,
+                );
+                let _ = resp.on_hover_text(format!("Not readable: {}", resolved.display()));
             }
         }
         Ok(_) => {
-            ui.colored_label(egui::Color32::from_rgb(240, 110, 100), "not a file");
-        }
-        Err(_) => {
-            ui.colored_label(
-                egui::Color32::from_rgb(240, 110, 100),
-                "missing/unreadable",
+            let resp = theme::badge(
+                ui,
+                "not a file",
+                theme::BADGE_ERROR_FG,
+                theme::BADGE_ERROR_BG,
             );
+            let _ = resp.on_hover_text(format!("Not a regular file: {}", resolved.display()));
+        }
+        Err(err) => {
+            let resp = theme::badge(
+                ui,
+                "missing",
+                theme::BADGE_ERROR_FG,
+                theme::BADGE_ERROR_BG,
+            );
+            let _ =
+                resp.on_hover_text(format!("Missing/unreadable: {} ({err})", resolved.display()));
         }
     }
 }
 
 fn opt_path_row(ui: &mut egui::Ui, label: &str, value: &mut Option<PathBuf>) -> bool {
     let mut browse = false;
-    ui.vertical(|ui| {
-        ui.horizontal(|ui| {
-            ui.label(label);
-            if let Some(p) = value.as_ref() {
-                show_file_status(ui, p);
-            }
-        });
-        ui.horizontal(|ui| {
-            let mut text = value
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let field_w = (ui.available_width() - 142.0).max(100.0);
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut text)
-                    .desired_width(field_w)
-                    .hint_text("/path/to/file.bin"),
-            );
-            if resp.changed() {
-                let trimmed = text.trim();
-                *value = if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(trimmed))
-                };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new(180.0, 26.0),
+            Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(96.0, 22.0),
+                    Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let _ = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(label).color(theme::TEXT),
+                                )
+                                .truncate(true)
+                                .selectable(false),
+                            )
+                            .on_hover_text(label);
+                    },
+                );
+                file_status_badge(ui, value.as_deref());
+            },
+        );
+        let mut text = value
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let field_w = (ui.available_width() - 134.0).max(100.0);
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .desired_width(field_w)
+                .hint_text("/path/to/file.bin"),
+        );
+        if resp.changed() {
+            let trimmed = text.trim();
+            *value = if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            };
+        }
+        if let Some(p) = value.as_ref() {
+            let _ = resp.on_hover_text(p.display().to_string());
+        } else if !text.is_empty() {
+            let _ = resp.on_hover_text(text);
+        }
+        let can_clear = value.is_some();
+        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_enabled(can_clear, egui::Button::new("Clear"))
+                .clicked()
+            {
+                *value = None;
             }
             if ui.button("Browse…").clicked() {
                 browse = true;
-            }
-            if ui.button("Clear").clicked() {
-                *value = None;
             }
         });
     });
@@ -1519,16 +1779,22 @@ fn opt_path_row(ui: &mut egui::Ui, label: &str, value: &mut Option<PathBuf>) -> 
 fn extra_bin_row(ui: &mut egui::Ui, name: &mut String, path: &mut PathBuf) -> (bool, bool) {
     let mut browse = false;
     let mut remove = false;
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    theme::nested_card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
         ui.horizontal(|ui| {
-            ui.label("Slot:");
+            ui.add(
+                egui::Label::new(RichText::new("Slot").small().color(theme::MUTED))
+                    .selectable(false),
+            );
             ui.add(
                 egui::TextEdit::singleline(name)
-                    .desired_width(72.0)
+                    .desired_width(120.0)
                     .hint_text("psram"),
             );
-            if !path.as_os_str().is_empty() {
-                show_file_status(ui, path);
+            if path.as_os_str().is_empty() {
+                file_status_badge(ui, None);
+            } else {
+                file_status_badge(ui, Some(path.as_path()));
             }
         });
         ui.horizontal(|ui| {
@@ -1537,7 +1803,7 @@ fn extra_bin_row(ui: &mut egui::Ui, name: &mut String, path: &mut PathBuf) -> (b
             } else {
                 path.to_string_lossy().into_owned()
             };
-            let field_w = (ui.available_width() - 195.0).max(100.0);
+            let field_w = (ui.available_width() - 222.0).max(100.0);
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut text)
                     .desired_width(field_w)
@@ -1551,15 +1817,32 @@ fn extra_bin_row(ui: &mut egui::Ui, name: &mut String, path: &mut PathBuf) -> (b
                     PathBuf::from(trimmed)
                 };
             }
-            if ui.button("Browse…").clicked() {
-                browse = true;
+            if !path.as_os_str().is_empty() {
+                let _ = resp.on_hover_text(path.display().to_string());
+            } else if !text.is_empty() {
+                let _ = resp.on_hover_text(text);
             }
-            if ui.button("Clear").clicked() {
-                path.clear();
-            }
-            if ui.small_button("Remove").clicked() {
-                remove = true;
-            }
+            let can_clear = !path.as_os_str().is_empty();
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                let remove_resp = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
+                        theme::danger_small_button(ui, "Remove")
+                    })
+                    .inner;
+                if remove_resp.clicked() {
+                    remove = true;
+                }
+                if ui
+                    .add_enabled(can_clear, egui::Button::new("Clear"))
+                    .clicked()
+                {
+                    path.clear();
+                }
+                if ui.button("Browse…").clicked() {
+                    browse = true;
+                }
+            });
         });
     });
     (browse, remove)
@@ -1567,6 +1850,10 @@ fn extra_bin_row(ui: &mut egui::Ui, name: &mut String, path: &mut PathBuf) -> (b
 
 impl eframe::App for EmulatorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.theme_applied {
+            theme::apply(ctx);
+            self.theme_applied = true;
+        }
         self.ensure_worker(ctx);
         self.poll_dialog(ctx);
         self.consume_frame();
@@ -1601,7 +1888,8 @@ impl eframe::App for EmulatorApp {
             self.cycle_key_rot();
         }
 
-        // Top toolbar: profile switcher, edit, pause/reset/reboot, body toggle, display/HUD.
+        // Top toolbar (two wrapping rows) with profile/profile actions on the
+        // left and an accented body toggle pinned to the right.
         let mut toggle_pause = false;
         let mut do_reset = false;
         let mut toggle_body = false;
@@ -1614,103 +1902,148 @@ impl eframe::App for EmulatorApp {
         let mut switch_to: Option<usize> = None;
 
         let selected_label = self.active_display_name();
+        let combo_label = if selected_label.chars().count() > 28 {
+            let mut s: String = selected_label.chars().take(27).collect();
+            s.push('…');
+            s
+        } else {
+            selected_label.clone()
+        };
         let show_body = self.current_show_body();
         let paused_label = if self.paused { "Resume" } else { "Pause" };
         let mode_label = self.layout.label();
         let fb_w = self.frame_fb_w;
         let fb_h = self.frame_fb_h;
 
-        egui::TopBottomPanel::top("controls").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Profile:");
-                egui::ComboBox::from_id_source("profile_switcher")
-                    .selected_text(selected_label.as_str())
-                    .width(190.0)
-                    .show_ui(ui, |ui| {
-                        let active_idx = self.store.active;
-                        for (idx, p) in self.store.profiles.iter().enumerate() {
-                            let label = format!("{} ({})", p.name, p.mode.label());
-                            if ui
-                                .selectable_label(
-                                    idx == active_idx && !self.cli_active,
-                                    label,
+        let toolbar_frame = egui::Frame::none()
+            .fill(theme::PANEL)
+            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+            .stroke(Stroke::new(1.0_f32, theme::BORDER));
+
+        egui::TopBottomPanel::top("controls")
+            .frame(toolbar_frame)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                let row_h = 30.0_f32;
+                ui.horizontal_top(|ui| {
+                    let total_w = ui.available_width();
+                    let gap = ui.spacing().item_spacing.x;
+                    let body_w = 104.0_f32.min((total_w * 0.3).max(84.0));
+                    let left_w = (total_w - body_w - gap).max(140.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, row_h),
+                        Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                            ui.set_min_width(left_w);
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Profile").small().color(theme::MUTED),
                                 )
+                                .selectable(false),
+                            );
+                            egui::ComboBox::from_id_source("profile_switcher")
+                                .selected_text(
+                                    RichText::new(combo_label.as_str()).color(theme::TEXT),
+                                )
+                                .width(180.0)
+                                .show_ui(ui, |ui| {
+                                    let active_idx = self.store.active;
+                                    for (idx, p) in self.store.profiles.iter().enumerate() {
+                                        let label =
+                                            format!("{} ({})", p.name, p.mode.label());
+                                        if ui
+                                            .selectable_label(
+                                                idx == active_idx && !self.cli_active,
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            switch_to = Some(idx);
+                                        }
+                                    }
+                                });
+                            if ui
+                                .button("Edit Paths…")
+                                .on_hover_text("Edit boot profiles and binary paths")
                                 .clicked()
                             {
-                                switch_to = Some(idx);
+                                open_editor = true;
                             }
-                        }
-                    });
-                if ui.button("Edit Paths…").clicked() {
-                    open_editor = true;
-                }
-                if ui.button("SD Image…").clicked() {
-                    open_sd_editor = true;
-                }
-                ui.separator();
-                if ui.button(paused_label).clicked() {
-                    toggle_pause = true;
-                }
-                if ui.button("Reset").clicked() {
-                    do_reset = true;
-                }
-                if ui
-                    .selectable_label(
-                        show_body,
-                        if show_body {
-                            "Show Body: ON"
-                        } else {
-                            "Show Body: OFF"
+                            if ui
+                                .button("SD Image…")
+                                .on_hover_text("Create or edit a FAT32 SD card image")
+                                .clicked()
+                            {
+                                open_sd_editor = true;
+                            }
+                            ui.separator();
+                            if ui.button(paused_label).clicked() {
+                                toggle_pause = true;
+                            }
+                            if ui
+                                .button("Reset")
+                                .on_hover_text("Reboot the active profile")
+                                .clicked()
+                            {
+                                do_reset = true;
+                            }
                         },
-                    )
-                    .clicked()
-                {
-                    toggle_body = true;
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button(format!("Rotate: {}", self.orientation.label()))
-                    .clicked()
-                {
-                    cycle_rot_btn = true;
-                }
-                if ui
-                    .button(format!("Layout: {} ({}×{})", mode_label, fb_w, fb_h))
-                    .clicked()
-                {
-                    cycle_layout_btn = true;
-                }
-                if ui
-                    .button(format!(
-                        "KeyRot: {} ({})",
-                        self.key_rot.label(),
-                        self.last_dpad_orient.label()
-                    ))
-                    .clicked()
-                {
-                    cycle_key_rot_btn = true;
-                }
-                if ui
-                    .button(format!("Keys: {}", self.sensitivity.label()))
-                    .clicked()
-                {
-                    cycle_sens_btn = true;
-                }
-                ui.label(format!(
-                    "{:.1} MIPS | {:.0} FPS | PC:0x{:08X} Key:0x{:02X}{}",
-                    self.display_mips,
-                    self.display_fps,
-                    self.hud_pc,
-                    self.hud_key,
-                    if self.frame_profile_name.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" | {}", self.frame_profile_name)
+                    );
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(body_w, row_h),
+                        Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let body_label = if show_body {
+                                "Body: ON"
+                            } else {
+                                "Body: OFF"
+                            };
+                            if theme::accent_toggle_button(ui, body_label, show_body)
+                                .on_hover_text("Show phone body")
+                                .clicked()
+                            {
+                                toggle_body = true;
+                            }
+                        },
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    if ui
+                        .button(format!("Rotate: {}", self.orientation.label()))
+                        .on_hover_text("Rotate display (F2)")
+                        .clicked()
+                    {
+                        cycle_rot_btn = true;
                     }
-                ));
+                    if ui
+                        .button(format!("Layout: {} ({}×{})", mode_label, fb_w, fb_h))
+                        .on_hover_text("Panel layout override (F3)")
+                        .clicked()
+                    {
+                        cycle_layout_btn = true;
+                    }
+                    if ui
+                        .button(format!(
+                            "KeyRot: {} ({})",
+                            self.key_rot.label(),
+                            self.last_dpad_orient.label()
+                        ))
+                        .on_hover_text("D-pad rotation (F4)")
+                        .clicked()
+                    {
+                        cycle_key_rot_btn = true;
+                    }
+                    if ui
+                        .button(format!("Keys: {}", self.sensitivity.label()))
+                        .on_hover_text("Keypad input sensitivity mode")
+                        .clicked()
+                    {
+                        cycle_sens_btn = true;
+                    }
+                });
             });
-        });
 
         if let Some(idx) = switch_to {
             self.switch_profile(idx);
@@ -1771,10 +2104,18 @@ impl eframe::App for EmulatorApp {
         }
 
         // Refresh texture when a new worker frame arrived or orientation changed.
+        let show_body_now = self.current_show_body();
         let tex_id = self.refresh_texture(ctx);
         let out_dims = self.last_tex_dims;
-        let lcd_aspect = out_dims.0 as f32 / out_dims.1.max(1) as f32;
-        let show_body_now = self.current_show_body();
+        let source_dims = self.last_frame_dims;
+        let lcd_aspect = if show_body_now {
+            // `show_body` counter-rotates the uploaded texture via mesh UVs so
+            // the LCD stays upright inside the rotated phone body; fit it using
+            // the original framebuffer aspect ratio.
+            source_dims.0 as f32 / source_dims.1.max(1) as f32
+        } else {
+            out_dims.0 as f32 / out_dims.1.max(1) as f32
+        };
 
         // Active key codes for body highlight (virtual pointer keys highlight
         // themselves via current pointer state; keyboard keys mirror here).
@@ -1785,14 +2126,75 @@ impl eframe::App for EmulatorApp {
             }
         }
 
-        // Slim bottom help bar (reserve before the central panel).
-        egui::TopBottomPanel::bottom("hints").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.small(
-                    "F2=Rotate  F3=Layout  F4=KeyRot  Arrows=D-pad  Enter=OK  Z/X=Soft  C=Dial  Backspace=End/Power  0-9=Digits  -=*  ==#",
-                );
+        // Slim monospace telemetry status bar with hover/wide key hints.
+        let status_frame = egui::Frame::none()
+            .fill(theme::PANEL)
+            .inner_margin(egui::Margin::symmetric(12.0, 4.0))
+            .stroke(Stroke::new(1.0_f32, theme::BORDER));
+        let profile_tag = if self.cli_active { "CLI" } else { "Profile" };
+        let profile_part = if self.frame_profile_name.is_empty() {
+            format!("{profile_tag}: {selected_label}")
+        } else {
+            format!("{profile_tag}: {selected_label} ({})", self.frame_profile_name)
+        };
+        let telemetry = format!(
+            "{:.1} MIPS · {:.0} FPS · PC 0x{:08X} · Key 0x{:02X} · {}",
+            self.display_mips, self.display_fps, self.hud_pc, self.hud_key, profile_part
+        );
+        let compact_hints = "F2 Rot · F3 Layout · F4 KeyRot · Arrows · Z/X Soft";
+        let full_hints = "F2 Rotate · F3 Layout · F4 KeyRot\nArrows D-pad · Enter OK · Z/X Soft Left/Right\nC Dial · Backspace End/Power · 0-9 Digits · - Star · = Hash";
+        let status_panel = egui::TopBottomPanel::bottom("status")
+            .frame(status_frame)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                ui.spacing_mut().interact_size.y = 18.0;
+                let full_w = ui.available_width();
+                let show_hints = full_w >= 920.0;
+                let hint_galley = if show_hints {
+                    Some(ui.fonts(|f| {
+                        f.layout_no_wrap(
+                            compact_hints.to_string(),
+                            FontId::monospace(10.0),
+                            theme::MUTED,
+                        )
+                    }))
+                } else {
+                    None
+                };
+                let hint_w = hint_galley
+                    .as_ref()
+                    .map(|g| g.size().x + 12.0)
+                    .unwrap_or(0.0);
+                let tel_w = (full_w - hint_w).max(80.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(tel_w, 18.0),
+                        Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&telemetry)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::MUTED),
+                                )
+                                .truncate(true)
+                                .selectable(false),
+                            );
+                        },
+                    );
+                    if let Some(galley) = hint_galley {
+                        let pos = egui::pos2(
+                            ui.max_rect().right() - galley.size().x,
+                            ui.max_rect().center().y - galley.size().y * 0.5,
+                        );
+                        ui.painter().galley(pos, galley, theme::MUTED);
+                    }
+                });
             });
-        });
+        let _ = status_panel
+            .response
+            .on_hover_text(format!("{telemetry}\n\n{full_hints}"));
 
         let error_banner = self
             .worker_spawn_error
@@ -1805,71 +2207,87 @@ impl eframe::App for EmulatorApp {
         let mut body_pressed_now = Vec::new();
         let mut body_clicked_now = Vec::new();
         let mut new_overlay_error: Option<String> = None;
+        let body_orientation = self.orientation;
         let overlay = &mut self.overlay;
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(msg) = &notice_banner {
-                ui.colored_label(egui::Color32::from_rgb(235, 180, 90), msg);
-            }
-            if let Some(msg) = &error_banner {
-                ui.colored_label(
-                    egui::Color32::from_rgb(240, 110, 100),
-                    format!("⚠ {msg}"),
-                );
-            }
-            if let Some(msg) = &overlay_error {
-                ui.colored_label(egui::Color32::from_rgb(235, 180, 90), msg);
-            }
+        let canvas_frame = egui::Frame::none()
+            .fill(theme::CANVAS)
+            .inner_margin(egui::Margin::same(12.0));
+        egui::CentralPanel::default()
+            .frame(canvas_frame)
+            .show(ctx, |ui| {
+                let mut banner_shown = false;
+                if let Some(msg) = &notice_banner {
+                    let _ = theme::warning_banner(ui, msg);
+                    banner_shown = true;
+                }
+                if let Some(msg) = &error_banner {
+                    let _ = theme::error_banner(ui, msg);
+                    banner_shown = true;
+                }
+                if let Some(msg) = &overlay_error {
+                    let _ = theme::warning_banner(ui, msg);
+                    banner_shown = true;
+                }
+                if banner_shown {
+                    ui.add_space(8.0);
+                }
 
-            if show_body_now {
-                let out = body::show_body(
-                    ui,
-                    tex_id,
-                    lcd_aspect,
-                    overlay,
-                    &active_codes,
-                );
-                // Suppress virtual key input while the profile editor is open
-                // so clicks on editor background never leak to buttons behind.
-                if !editor_open {
-                    body_pressed_now = out.pressed;
-                    body_clicked_now = out.clicked;
-                    if out.overlay_error.is_some() {
-                        new_overlay_error = out.overlay_error;
+                if show_body_now {
+                    let out = body::show_body(
+                        ui,
+                        tex_id,
+                        lcd_aspect,
+                        overlay,
+                        &active_codes,
+                        body_orientation,
+                    );
+                    // Suppress virtual key input while an editor is open so
+                    // clicks on the editor background never leak to buttons.
+                    if !editor_open {
+                        body_pressed_now = out.pressed;
+                        body_clicked_now = out.clicked;
+                        if out.overlay_error.is_some() {
+                            new_overlay_error = out.overlay_error;
+                        }
                     }
+                } else {
+                    let avail = ui.available_rect_before_wrap();
+                    let pad = 20.0_f32;
+                    let aw = (avail.width() - pad * 2.0).max(16.0);
+                    let ah = (avail.height() - pad * 2.0).max(16.0);
+                    let aspect = lcd_aspect.max(0.01);
+                    let mut w = aw;
+                    let mut h = w / aspect;
+                    if h > ah {
+                        h = ah;
+                        w = h * aspect;
+                    }
+                    let rect = Rect::from_center_size(
+                        avail.center(),
+                        egui::vec2(w.max(1.0), h.max(1.0)),
+                    );
+                    let painter = ui.painter_at(avail);
+                    let bezel = rect.expand(5.0);
+                    painter.rect_filled(
+                        bezel.translate(egui::vec2(0.0, 4.0)),
+                        Rounding::same(12.0),
+                        egui::Color32::from_black_alpha(110),
+                    );
+                    painter.rect_filled(bezel, Rounding::same(9.0), theme::CARD);
+                    painter.rect_stroke(
+                        bezel,
+                        Rounding::same(9.0),
+                        Stroke::new(1.0_f32, theme::BORDER),
+                    );
+                    painter.rect_filled(rect, Rounding::same(3.0), egui::Color32::BLACK);
+                    painter.image(
+                        tex_id,
+                        rect,
+                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
                 }
-            } else {
-                let avail = ui.available_rect_before_wrap();
-                let pad = 8.0;
-                let aw = (avail.width() - pad * 2.0).max(16.0);
-                let ah = (avail.height() - pad * 2.0).max(16.0);
-                let aspect = lcd_aspect.max(0.01);
-                let mut w = aw;
-                let mut h = w / aspect;
-                if h > ah {
-                    h = ah;
-                    w = h * aspect;
-                }
-                let rect = egui::Rect::from_center_size(
-                    avail.center(),
-                    egui::vec2(w.max(1.0), h.max(1.0)),
-                );
-                let painter = ui.painter_at(avail);
-                painter.rect_filled(
-                    rect,
-                    egui::Rounding::ZERO,
-                    egui::Color32::BLACK,
-                );
-                painter.image(
-                    tex_id,
-                    rect,
-                    egui::Rect::from_min_max(
-                        egui::pos2(0.0, 0.0),
-                        egui::pos2(1.0, 1.0),
-                    ),
-                    egui::Color32::WHITE,
-                );
-            }
-        });
+            });
 
         if show_body_now {
             self.body_pressed_now = body_pressed_now;
@@ -1920,8 +2338,9 @@ fn merge_virtual_down(held: &[u8], clicked: &[u8], prev: &[u8]) -> Vec<u8> {
 pub fn run_startup(startup: GuiStartup) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 780.0])
-            .with_title("sc6531e-emu (itel i2163)"),
+            .with_inner_size([860.0, 860.0])
+            .with_min_inner_size([740.0, 560.0])
+            .with_title("sc6531e-emu"),
         ..Default::default()
     };
     eframe::run_native(

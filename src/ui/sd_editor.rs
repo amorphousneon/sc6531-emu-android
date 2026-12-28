@@ -10,7 +10,11 @@
 //! never touched until the user explicitly clicks **Package**.
 
 use super::dialogs::{self, DialogPathsResult};
-use eframe::egui::{self, Color32, RichText, Stroke};
+use super::theme;
+use eframe::egui::{
+    self, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Layout, Margin, Pos2, Rect,
+    RichText, Rounding, Sense, Shape, Stroke, Vec2,
+};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -97,13 +101,6 @@ impl EntryOrigin {
         match self {
             Self::Existing => "existing",
             Self::Staged => "newly staged",
-        }
-    }
-
-    const fn color(self) -> Color32 {
-        match self {
-            Self::Existing => Color32::from_rgb(150, 172, 205),
-            Self::Staged => Color32::from_rgb(130, 214, 146),
         }
     }
 }
@@ -1470,10 +1467,8 @@ impl SdEditor {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .min_width(680.0)
-            .max_width(980.0)
-            .default_width(820.0)
-            .default_height(660.0)
+            .default_size(SD_WINDOW_DEFAULT_SIZE)
+            .min_size(SD_WINDOW_MIN_SIZE)
             .show(ctx, |ui| {
                 close_clicked = self.ui_contents(ctx, ui);
             });
@@ -1502,325 +1497,652 @@ impl SdEditor {
         let mut go_up = false;
         let mut close_clicked = false;
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label("New image size:");
-            for preset in [32u64, 64, 128] {
+        // Compact control metrics for dense, card-grouped content.
+        ui.spacing_mut().interact_size.y = 26.0;
+        ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
+        let status = self.status.clone();
+        let task_label = self.task.as_ref().map(|task| task.label.clone());
+        let pending_dialog = self.pending_dialog.is_some();
+
+        // Status banner + footer are pinned at the bottom of the window.
+        egui::TopBottomPanel::bottom("sd_editor_bottom")
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::PANEL)
+                    .inner_margin(Margin {
+                        left: 0.0,
+                        right: 0.0,
+                        top: 6.0,
+                        bottom: 0.0,
+                    }),
+            )
+            .show_inside(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                let mut above_footer = false;
+                if let Some(status) = &status {
+                    match status.kind {
+                        StatusKind::Info => {
+                            let _ = theme::info_banner(ui, &status.text);
+                        }
+                        StatusKind::Success => {
+                            let _ = theme::success_banner(ui, &status.text);
+                        }
+                        StatusKind::Error => {
+                            let _ = theme::error_banner(ui, &status.text);
+                        }
+                    }
+                    above_footer = true;
+                }
+                if let Some(label) = &task_label {
+                    if above_footer {
+                        ui.add_space(4.0);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add(
+                            egui::Label::new(RichText::new(label).color(theme::TEXT))
+                                .wrap(true)
+                                .selectable(false),
+                        );
+                    });
+                    above_footer = true;
+                } else if pending_dialog {
+                    if above_footer {
+                        ui.add_space(4.0);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Waiting for native file dialog…")
+                                    .color(theme::TEXT),
+                            )
+                            .selectable(false),
+                        );
+                    });
+                    above_footer = true;
+                }
+                if above_footer {
+                    ui.add_space(4.0);
+                }
+                ui.separator();
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Staged edits apply on Package.")
+                                .small()
+                                .color(theme::MUTED),
+                        )
+                        .wrap(false)
+                        .selectable(false),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().button_padding = Vec2::new(12.0, 5.0);
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                theme::primary_button(ui, "Package & Attach to Profile (sd)")
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            package_attach_clicked = true;
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Package").wrap(false))
+                            .clicked()
+                        {
+                            package_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        // ------------------------------------------------------------------
+        // Image bar card: size presets, clearly labeled custom size (MB),
+        // New Image + Open Existing grouped together.
+        // ------------------------------------------------------------------
+        theme::section_card(ui, "", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                ui.add(
+                    egui::Label::new(RichText::new("Size:").color(theme::MUTED))
+                        .selectable(false),
+                );
+                for preset in [32u64, 64, 128] {
+                    if theme::pill_toggle(
+                        ui,
+                        format!("{preset} MB"),
+                        self.image_size_mb == preset,
+                    )
+                    .clicked()
+                    {
+                        self.image_size_mb = preset;
+                    }
+                }
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(RichText::new("Custom:").color(theme::MUTED))
+                        .selectable(false),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.image_size_mb)
+                        .clamp_range(MIN_IMAGE_MB..=MAX_IMAGE_MB)
+                        .speed(1.0)
+                        .suffix(" MB"),
+                );
+                ui.add_space(4.0);
                 if ui
-                    .selectable_label(self.image_size_mb == preset, format!("{preset} MB"))
+                    .add_enabled(!busy, egui::Button::new("New Image").wrap(false))
                     .clicked()
                 {
-                    self.image_size_mb = preset;
+                    new_image_clicked = true;
                 }
-            }
-            ui.add(
-                egui::DragValue::new(&mut self.image_size_mb)
-                    .clamp_range(MIN_IMAGE_MB..=MAX_IMAGE_MB)
-                    .speed(1.0)
-                    .suffix(" MB"),
-            );
-            if ui
-                .add_enabled(!busy, egui::Button::new("New Image"))
-                .clicked()
-            {
-                new_image_clicked = true;
-            }
-            ui.separator();
-            if ui
-                .add_enabled(!busy, egui::Button::new("Open Existing .img…"))
-                .clicked()
-            {
-                open_image_dialog = true;
-            }
-            if ui
-                .add_enabled(!busy, egui::Button::new("Add Files…"))
-                .clicked()
-            {
-                add_files_dialog = true;
-            }
-            if ui
-                .add_enabled(!busy, egui::Button::new("Add Folder…"))
-                .clicked()
-            {
-                add_folder_dialog = true;
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new("Open Existing .img…").wrap(false),
+                    )
+                    .clicked()
+                {
+                    open_image_dialog = true;
+                }
+            });
+        });
+
+        // ------------------------------------------------------------------
+        // Output card: full-width Output .img field + right-aligned Save As.
+        // ------------------------------------------------------------------
+        ui.add_space(6.0);
+        let open_source = self.open_image_path.clone();
+        theme::section_card(ui, "Output", |ui| {
+            // Compute the row budget once from the card's inner width. Reserve
+            // explicit label/button columns and the TextEdit frame margin so no
+            // available-width feedback can ratchet the window wider each frame.
+            let card_w = ui.available_width();
+            const OUTPUT_LABEL_W: f32 = 82.0;
+            const SAVE_AS_W: f32 = 92.0;
+            const TEXT_EDIT_MARGIN_X: f32 = 8.0;
+            const OUTPUT_ROW_H: f32 = 26.0;
+            let spacing_x = ui.spacing().item_spacing.x;
+            let field_inner_w = (card_w
+                - OUTPUT_LABEL_W
+                - SAVE_AS_W
+                - spacing_x * 2.0
+                - TEXT_EDIT_MARGIN_X)
+                .max(72.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(OUTPUT_LABEL_W, OUTPUT_ROW_H),
+                    Layout::left_to_right(Align::Center).with_main_justify(true),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new("Output .img").color(theme::MUTED))
+                                .selectable(false),
+                        );
+                    },
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.save_path_text)
+                        .desired_width(field_inner_w)
+                        .margin(Margin::symmetric(4.0, 2.0))
+                        .hint_text("~/.local/share/sc6531e-emu/sd.img"),
+                );
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new("Save As…")
+                            .wrap(false)
+                            .min_size(Vec2::new(SAVE_AS_W, 0.0)),
+                    )
+                    .clicked()
+                {
+                    save_as_dialog = true;
+                }
+            });
+            if let Some(source) = &open_source {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let _ = theme::badge(
+                        ui,
+                        "read-only source",
+                        theme::BADGE_INFO_FG,
+                        theme::BADGE_INFO_BG,
+                    );
+                    let text = source.display().to_string();
+                    let _ = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(text.as_str())
+                                    .small()
+                                    .color(theme::MUTED),
+                            )
+                            .truncate(true)
+                            .selectable(false),
+                        )
+                        .on_hover_text(text);
+                });
             }
         });
 
-        if let Some(source) = &self.open_image_path {
-            ui.small(format!(
-                "Opened source (read-only): {}",
-                source.display()
-            ));
-        } else {
-            ui.small("Staged tree: new image (no source .img opened).");
-        }
-
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Output .img:");
-            let field_w = (ui.available_width() - 280.0).max(200.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.save_path_text)
-                    .desired_width(field_w)
-                    .hint_text("~/.local/share/sc6531e-emu/sd.img"),
-            );
-            if ui
-                .add_enabled(!busy, egui::Button::new("Save As…"))
-                .clicked()
-            {
-                save_as_dialog = true;
-            }
-            if ui
-                .add_enabled(!busy, egui::Button::new("Package"))
-                .clicked()
-            {
-                package_clicked = true;
-            }
-            if ui
-                .add_enabled(
-                    !busy,
-                    egui::Button::new("Package & Attach to Profile (sd)"),
-                )
-                .clicked()
-            {
-                package_attach_clicked = true;
-            }
-        });
-
-        if let Some(task) = &self.task {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(&task.label);
-            });
-        } else if self.pending_dialog.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Waiting for native file dialog…");
-            });
-        }
-
-        if let Some(status) = &self.status {
-            let color = match status.kind {
-                StatusKind::Info => Color32::from_rgb(235, 190, 100),
-                StatusKind::Success => Color32::from_rgb(130, 214, 146),
-                StatusKind::Error => Color32::from_rgb(240, 110, 100),
-            };
-            ui.colored_label(color, RichText::new(&status.text));
-        }
-
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !busy && !self.current_dir.is_empty(),
-                    egui::Button::new("Up"),
-                )
-                .clicked()
-            {
-                go_up = true;
-            }
-            let mut clicked_path: Option<Vec<String>> = None;
-            if ui
-                .selectable_label(self.current_dir.is_empty(), "SD:/")
-                .clicked()
-            {
-                clicked_path = Some(Vec::new());
-            }
-            for (idx, part) in self.current_dir.iter().enumerate() {
-                ui.label("/");
-                if ui
-                    .selectable_label(idx + 1 == self.current_dir.len(), part)
-                    .clicked()
-                {
-                    clicked_path = Some(self.current_dir[..=idx].to_vec());
-                }
-            }
-            if let Some(path) = clicked_path {
-                nav_target = Some(path);
-            }
-            ui.separator();
-            let stats = self.tree.stats();
-            ui.small(format!(
-                "{} folders · {} files · {} staged total",
+        // ------------------------------------------------------------------
+        // Browser toolbar: Up + clickable breadcrumbs + right-aligned counts,
+        // then grouped add actions and inline New Folder.
+        // ------------------------------------------------------------------
+        ui.add_space(6.0);
+        let stats = self.tree.stats();
+        let current_dir = self.current_dir.clone();
+        let current_label = format!("SD:{}", display_path(&current_dir));
+        theme::section_card(ui, "", |ui| {
+            // Pin the summary to the right and give breadcrumbs the remaining
+            // width in a horizontal scroll strip. This keeps deep paths from
+            // forcing the resizable window wider while every pill stays
+            // reachable (and the newest segment is visible by default).
+            let summary = format!(
+                "{} folders · {} files · {} total",
                 stats.dirs,
                 stats.files,
                 format_size(stats.bytes)
-            ));
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label("New folder:");
-            let resp = ui.add_enabled(
-                !busy,
-                egui::TextEdit::singleline(&mut self.new_folder_name)
-                    .desired_width(180.0)
-                    .hint_text("folder name"),
             );
-            let enter = resp.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && !busy
-                && !self.new_folder_name.trim().is_empty();
-            if ui
-                .add_enabled(
-                    !busy && !self.new_folder_name.trim().is_empty(),
-                    egui::Button::new("New Folder"),
-                )
-                .clicked()
-                || enter
-            {
-                create_folder_clicked = true;
-            }
-            ui.small(format!(
-                "Current: SD:{}",
-                display_path(&self.current_dir)
-            ));
-        });
-
-        ui.add_space(4.0);
-        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        let drop_fill = if hovering {
-            Color32::from_rgba_unmultiplied(70, 140, 230, 26)
-        } else {
-            ui.visuals().extreme_bg_color
-        };
-        let drop_stroke = if hovering {
-            Stroke::new(1.5_f32, Color32::from_rgb(115, 175, 255))
-        } else {
-            ui.visuals().widgets.noninteractive.bg_stroke
-        };
-        let current_label = format!("SD:{}", display_path(&self.current_dir));
-        egui::Frame::none()
-            .fill(drop_fill)
-            .stroke(drop_stroke)
-            .rounding(6.0)
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                if hovering {
-                    ui.colored_label(
-                        Color32::from_rgb(140, 195, 255),
-                        format!("Drop files or folders here to add them to {current_label}"),
-                    );
+            let small_font = egui::TextStyle::Small.resolve(ui.style());
+            let summary_w = ui
+                .fonts(|fonts| {
+                    fonts
+                        .layout_no_wrap(summary.clone(), small_font, theme::MUTED)
+                        .size()
+                        .x
+                })
+                .ceil()
+                + 2.0;
+            const NAV_ROW_H: f32 = 26.0;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui
+                    .add_enabled(
+                        !busy && !current_dir.is_empty(),
+                        egui::Button::new("Up").wrap(false),
+                    )
+                    .clicked()
+                {
+                    go_up = true;
                 }
-                egui::ScrollArea::vertical()
-                    .id_source("sd_editor_listing")
-                    .max_height(300.0)
-                    .show(ui, |ui| {
-                        let rows = self.current_rows();
-                        if rows.is_empty() {
-                            ui.small("This folder is empty. Drop files/folders here or use Add Files… / Add Folder…");
-                        } else {
-                            egui::Grid::new("sd_editor_entries")
-                                .num_columns(5)
-                                .striped(true)
-                                .spacing([10.0, 4.0])
-                                .show(ui, |ui| {
-                                    ui.strong("Type");
-                                    ui.strong("Name");
-                                    ui.strong("Size");
-                                    ui.strong("Source");
-                                    ui.strong("Actions");
-                                    ui.end_row();
-
-                                    for row in rows {
-                                        let (kind, name, size, origin, detail) = match row {
-                                            ListedEntry::Dir {
-                                                name,
-                                                size,
-                                                files,
-                                                dirs,
-                                                origin,
-                                            } => (
-                                                "DIR",
-                                                name,
-                                                size,
-                                                origin,
-                                                format!("{files} files, {dirs} subfolders"),
-                                            ),
-                                            ListedEntry::File { name, size, origin } => {
-                                                ("FILE", name, size, origin, String::new())
-                                            }
-                                        };
-                                        let is_dir = kind == "DIR";
-                                        if self.rename_target.as_deref() == Some(name.as_str()) {
-                                            ui.label(kind);
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.rename_text)
-                                                    .desired_width(200.0),
-                                            );
-                                            ui.label(format_size(size));
-                                            ui.colored_label(origin.color(), origin.label());
-                                            ui.horizontal(|ui| {
-                                                if ui.small_button("OK").clicked()
-                                                    || ui.input(|i| {
-                                                        i.key_pressed(egui::Key::Enter)
-                                                    })
-                                                {
-                                                    rename_commit = Some(name.clone());
-                                                }
-                                                if ui.small_button("Cancel").clicked() {
-                                                    rename_cancel = true;
-                                                }
-                                            });
-                                        } else {
-                                            ui.label(kind);
-                                            if is_dir {
-                                                if ui
-                                                    .selectable_label(false, &name)
-                                                    .on_hover_text("Open folder")
-                                                    .clicked()
-                                                {
-                                                    enter_dir = Some(name.clone());
-                                                }
-                                            } else {
-                                                ui.label(&name);
-                                            }
-                                            if detail.is_empty() {
-                                                ui.label(format_size(size));
-                                            } else {
-                                                ui.label(format!(
-                                                    "{} ({detail})",
-                                                    format_size(size)
-                                                ));
-                                            }
-                                            ui.colored_label(origin.color(), origin.label());
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .add_enabled(
-                                                        !busy,
-                                                        egui::Button::new("Rename")
-                                                            .small(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    rename_start = Some(name.clone());
-                                                }
-                                                if ui
-                                                    .add_enabled(
-                                                        !busy,
-                                                        egui::Button::new("Delete")
-                                                            .small(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    delete_name = Some(name.clone());
-                                                }
-                                            });
+                let gap = ui.spacing().item_spacing.x;
+                let nav_w = (ui.available_width() - summary_w - gap).max(80.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(nav_w, NAV_ROW_H),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_source("sd_editor_breadcrumb_scroll")
+                            .max_width(nav_w)
+                            .min_scrolled_width(nav_w)
+                            .auto_shrink([false, false])
+                            .stick_to_right(true)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if theme::pill_toggle(
+                                        ui,
+                                        "SD:/",
+                                        current_dir.is_empty(),
+                                    )
+                                    .clicked()
+                                    {
+                                        nav_target = Some(Vec::new());
+                                    }
+                                    let mut clicked_path: Option<Vec<String>> = None;
+                                    for (idx, part) in current_dir.iter().enumerate() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("›").color(theme::MUTED),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        if theme::pill_toggle(
+                                            ui,
+                                            part.as_str(),
+                                            idx + 1 == current_dir.len(),
+                                        )
+                                        .clicked()
+                                        {
+                                            clicked_path =
+                                                Some(current_dir[..=idx].to_vec());
                                         }
-                                        ui.end_row();
+                                    }
+                                    if let Some(path) = clicked_path {
+                                        nav_target = Some(path);
                                     }
                                 });
-                        }
-                    });
+                            });
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(summary_w, NAV_ROW_H),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(summary.as_str())
+                                    .small()
+                                    .color(theme::MUTED),
+                            )
+                            .truncate(true)
+                            .selectable(false),
+                        );
+                    },
+                );
             });
-
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Close").clicked() {
-                close_clicked = true;
-            }
-            ui.small(
-                "Tree edits stay staged; the output .img is written atomically only when you click Package.",
-            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Add Files…").wrap(false))
+                    .clicked()
+                {
+                    add_files_dialog = true;
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Add Folder…").wrap(false))
+                    .clicked()
+                {
+                    add_folder_dialog = true;
+                }
+                ui.add_space(4.0);
+                let resp = ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::singleline(&mut self.new_folder_name)
+                        .desired_width(170.0)
+                        .hint_text("new folder name"),
+                );
+                let enter = resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !busy
+                    && !self.new_folder_name.trim().is_empty();
+                if ui
+                    .add_enabled(
+                        !busy && !self.new_folder_name.trim().is_empty(),
+                        egui::Button::new("New Folder").wrap(false),
+                    )
+                    .clicked()
+                    || enter
+                {
+                    create_folder_clicked = true;
+                }
+            });
         });
+
+        // ------------------------------------------------------------------
+        // File table / drop zone (flexible height, explorer framing).
+        // ------------------------------------------------------------------
+        ui.add_space(6.0);
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let rows = self.current_rows();
+        let table_h = ui.available_height().max(220.0);
+        let table_fill = if hovering {
+            Color32::from_rgba_unmultiplied(0x3B, 0x82, 0xF6, 0x1C)
+        } else {
+            theme::INPUT_BG
+        };
+        let table_stroke = if hovering {
+            Stroke::new(1.2_f32, theme::PRIMARY_HOVER)
+        } else {
+            Stroke::new(1.0_f32, theme::BORDER)
+        };
+        egui::Frame::none()
+            .fill(table_fill)
+            .stroke(table_stroke)
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::same(0.0))
+            .show(ui, |ui| {
+                let outer_w = ui.available_width();
+                let min_h = (table_h - 2.0).max(200.0);
+                ui.set_min_size(Vec2::new(outer_w, min_h));
+                if hovering || rows.is_empty() {
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(outer_w, min_h), Sense::hover());
+                    paint_drop_callout(ui, rect, hovering, &current_label);
+                } else {
+                    let content_w = (outer_w - LISTING_SCROLLBAR_RESERVE_W)
+                        .max(ROW_PAD_X * 2.0
+                            + COL_KIND_W
+                            + COL_SIZE_W
+                            + COL_ORIGIN_W
+                            + COL_ACTIONS_W
+                            + COL_GAP * 4.0
+                            + 120.0);
+                    let cols = TableCols::compute(content_w);
+                    paint_table_header(ui, content_w, cols);
+                    let scroll_h = (min_h - TABLE_HEADER_H).max(120.0);
+                    egui::ScrollArea::vertical()
+                        .id_source("sd_editor_listing")
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
+                        .max_height(scroll_h)
+                        .min_scrolled_height(scroll_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (row_idx, row) in rows.into_iter().enumerate() {
+                                let (is_dir, name, size, origin, detail) = match row {
+                                    ListedEntry::Dir {
+                                        name,
+                                        size,
+                                        files,
+                                        dirs,
+                                        origin,
+                                    } => (
+                                        true,
+                                        name,
+                                        size,
+                                        origin,
+                                        format!("{files} files · {dirs} folders"),
+                                    ),
+                                    ListedEntry::File { name, size, origin } => {
+                                        (false, name, size, origin, String::new())
+                                    }
+                                };
+                                let editing =
+                                    self.rename_target.as_deref() == Some(name.as_str());
+                                let row_h = 30.0_f32;
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(content_w, row_h),
+                                    Sense::hover(),
+                                );
+                                let hovered = ui.rect_contains_pointer(rect);
+                                let bg = if hovered {
+                                    theme::HOVER
+                                } else if row_idx % 2 == 1 {
+                                    theme::ROW_ALT
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if bg != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(rect, Rounding::ZERO, bg);
+                                }
+                                ui.painter().hline(
+                                    rect.x_range(),
+                                    rect.bottom() - 0.5,
+                                    Stroke::new(1.0_f32, Color32::from_rgb(0x1E, 0x23, 0x2C)),
+                                );
+                                let inner = Rect::from_min_max(
+                                    Pos2::new(rect.min.x + ROW_PAD_X, rect.min.y),
+                                    Pos2::new(rect.max.x - ROW_PAD_X, rect.max.y),
+                                );
+                                let mut row_ui = ui.child_ui_with_id_source(
+                                    inner,
+                                    Layout::left_to_right(Align::Center),
+                                    ("sd_row", row_idx),
+                                );
+                                row_ui.spacing_mut().item_spacing = Vec2::new(COL_GAP, 0.0);
+                                row_ui.allocate_ui_with_layout(
+                                    Vec2::new(cols.name, row_h - 2.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        const ROW_ICON_W: f32 = 14.0;
+                                        const ROW_ICON_GAP: f32 = 5.0;
+                                        const TEXT_EDIT_MARGIN_X: f32 = 8.0;
+                                        ui.spacing_mut().item_spacing.x = ROW_ICON_GAP;
+                                        paint_entry_icon(ui, is_dir);
+                                        if editing {
+                                            let rename_w = (cols.name
+                                                - ROW_ICON_W
+                                                - ROW_ICON_GAP
+                                                - TEXT_EDIT_MARGIN_X)
+                                                .max(52.0);
+                                            let resp = ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.rename_text,
+                                                )
+                                                .desired_width(rename_w)
+                                                .margin(Margin::symmetric(4.0, 2.0))
+                                                .hint_text("new name"),
+                                            );
+                                            if !resp.has_focus() {
+                                                resp.request_focus();
+                                            }
+                                        } else if is_dir {
+                                            let label = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(name.as_str())
+                                                            .color(theme::TEXT),
+                                                    )
+                                                    .sense(Sense::click())
+                                                    .truncate(true),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text(format!(
+                                                    "Open folder · {detail}"
+                                                ));
+                                            if label.clicked() {
+                                                enter_dir = Some(name.clone());
+                                            }
+                                        } else {
+                                            let resp = ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(name.as_str())
+                                                        .color(theme::TEXT),
+                                                )
+                                                .truncate(true)
+                                                .selectable(false),
+                                            );
+                                            if !detail.is_empty() {
+                                                let _ = resp.on_hover_text(&detail);
+                                            } else {
+                                                let _ = resp.on_hover_text(&name);
+                                            }
+                                        }
+                                    },
+                                );
+                                row_ui.allocate_ui_with_layout(
+                                    Vec2::new(cols.kind, row_h - 2.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(if is_dir {
+                                                    "Folder"
+                                                } else {
+                                                    "File"
+                                                })
+                                                .small()
+                                                .color(theme::MUTED),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    },
+                                );
+                                row_ui.allocate_ui_with_layout(
+                                    Vec2::new(cols.size, row_h - 2.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format_size(size))
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(theme::TEXT),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    },
+                                );
+                                row_ui.allocate_ui_with_layout(
+                                    Vec2::new(cols.origin, row_h - 2.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        let (fg, bg) = match origin {
+                                            EntryOrigin::Existing => (
+                                                theme::BADGE_NEUTRAL_FG,
+                                                theme::BADGE_NEUTRAL_BG,
+                                            ),
+                                            EntryOrigin::Staged => (
+                                                theme::BADGE_INFO_FG,
+                                                theme::BADGE_INFO_BG,
+                                            ),
+                                        };
+                                        let _ = theme::badge(ui, origin.label(), fg, bg);
+                                    },
+                                );
+                                row_ui.allocate_ui_with_layout(
+                                    Vec2::new(cols.actions, row_h - 2.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.spacing_mut().button_padding = Vec2::new(7.0, 2.0);
+                                        if editing {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new("OK")
+                                                        .small()
+                                                        .wrap(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                rename_commit = Some(name.clone());
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new("Cancel")
+                                                        .small()
+                                                        .wrap(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                rename_cancel = true;
+                                            }
+                                        } else {
+                                            let del_resp = ui.add_enabled_ui(!busy, |ui| {
+                                                theme::danger_small_button(ui, "Delete")
+                                            });
+                                            if del_resp.inner.clicked() {
+                                                delete_name = Some(name.clone());
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    egui::Button::new("Rename")
+                                                        .small()
+                                                        .wrap(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                rename_start = Some(name.clone());
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                }
+            });
 
         if let Some(path) = nav_target {
             self.current_dir = path;
@@ -1902,9 +2224,18 @@ impl SdEditor {
             self.rename_text = new_name.clone();
             self.rename_target = Some(new_name);
         }
-        if rename_cancel {
+        if rename_cancel
+            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                && self.rename_target.is_some()
+        {
             self.rename_target = None;
             self.rename_text.clear();
+        }
+        if rename_commit.is_none()
+            && self.rename_target.is_some()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            rename_commit = self.rename_target.clone();
         }
         if rename_commit.is_some()
             && let Some(new_name) = self.rename_target.clone()
@@ -1943,6 +2274,233 @@ impl SdEditor {
         }
         close_clicked
     }
+}
+
+const SD_WINDOW_DEFAULT_SIZE: [f32; 2] = [760.0, 540.0];
+const SD_WINDOW_MIN_SIZE: [f32; 2] = [660.0, 480.0];
+const TABLE_HEADER_H: f32 = 26.0;
+const LISTING_SCROLLBAR_RESERVE_W: f32 = 10.0;
+const ROW_PAD_X: f32 = 8.0;
+const COL_GAP: f32 = 8.0;
+const COL_KIND_W: f32 = 54.0;
+const COL_SIZE_W: f32 = 72.0;
+const COL_ORIGIN_W: f32 = 92.0;
+const COL_ACTIONS_W: f32 = 136.0;
+
+#[derive(Clone, Copy)]
+struct TableCols {
+    name: f32,
+    kind: f32,
+    size: f32,
+    origin: f32,
+    actions: f32,
+}
+
+impl TableCols {
+    fn compute(width: f32) -> Self {
+        let fixed = ROW_PAD_X * 2.0
+            + COL_KIND_W
+            + COL_SIZE_W
+            + COL_ORIGIN_W
+            + COL_ACTIONS_W
+            + COL_GAP * 4.0;
+        Self {
+            name: (width - fixed).max(120.0),
+            kind: COL_KIND_W,
+            size: COL_SIZE_W,
+            origin: COL_ORIGIN_W,
+            actions: COL_ACTIONS_W,
+        }
+    }
+}
+
+fn paint_table_header(ui: &mut egui::Ui, width: f32, cols: TableCols) {
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, TABLE_HEADER_H), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        Rounding {
+            nw: 8.0,
+            ne: 8.0,
+            sw: 0.0,
+            se: 0.0,
+        },
+        theme::CARD,
+    );
+    painter.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, theme::BORDER),
+    );
+    let inner = rect.shrink2(Vec2::new(ROW_PAD_X, 0.0));
+    let mut row_ui = ui.child_ui_with_id_source(
+        inner,
+        Layout::left_to_right(Align::Center),
+        "sd_table_header",
+    );
+    row_ui.spacing_mut().item_spacing = Vec2::new(COL_GAP, 0.0);
+    let header = |ui: &mut egui::Ui, text: &str| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(text)
+                    .size(10.5)
+                    .color(theme::MUTED)
+                    .strong(),
+            )
+            .selectable(false),
+        );
+    };
+    row_ui.allocate_ui_with_layout(
+        Vec2::new(cols.name, TABLE_HEADER_H - 2.0),
+        Layout::left_to_right(Align::Center),
+        |ui| header(ui, "Name"),
+    );
+    row_ui.allocate_ui_with_layout(
+        Vec2::new(cols.kind, TABLE_HEADER_H - 2.0),
+        Layout::left_to_right(Align::Center),
+        |ui| header(ui, "Type"),
+    );
+    row_ui.allocate_ui_with_layout(
+        Vec2::new(cols.size, TABLE_HEADER_H - 2.0),
+        Layout::right_to_left(Align::Center),
+        |ui| header(ui, "Size"),
+    );
+    row_ui.allocate_ui_with_layout(
+        Vec2::new(cols.origin, TABLE_HEADER_H - 2.0),
+        Layout::left_to_right(Align::Center),
+        |ui| header(ui, "Origin"),
+    );
+    row_ui.allocate_ui_with_layout(
+        Vec2::new(cols.actions, TABLE_HEADER_H - 2.0),
+        Layout::right_to_left(Align::Center),
+        |ui| header(ui, "Actions"),
+    );
+}
+
+fn paint_entry_icon(ui: &mut egui::Ui, is_dir: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
+    let painter = ui.painter();
+    if is_dir {
+        let tab = Rect::from_min_size(rect.min + Vec2::new(0.5, 2.5), Vec2::new(5.5, 3.0));
+        let body = Rect::from_min_size(rect.min + Vec2::new(0.5, 4.5), Vec2::new(13.0, 9.5));
+        painter.rect_filled(tab, Rounding::same(1.0), Color32::from_rgb(0x8C, 0x75, 0x3F));
+        painter.rect_filled(
+            body,
+            Rounding::same(2.0),
+            Color32::from_rgb(0xC6, 0xA3, 0x5C),
+        );
+        painter.rect_stroke(
+            body,
+            Rounding::same(2.0),
+            Stroke::new(0.9_f32, Color32::from_rgb(0xE2, 0xC4, 0x7E)),
+        );
+    } else {
+        let page = Rect::from_min_size(rect.min + Vec2::new(2.0, 1.5), Vec2::new(10.0, 13.0));
+        painter.rect_filled(
+            page,
+            Rounding::same(2.0),
+            Color32::from_rgb(0x35, 0x3C, 0x49),
+        );
+        painter.rect_stroke(
+            page,
+            Rounding::same(2.0),
+            Stroke::new(0.9_f32, Color32::from_rgb(0x6C, 0x77, 0x8A)),
+        );
+        let line = Stroke::new(0.8_f32, Color32::from_rgb(0x8E, 0x98, 0xA8));
+        painter.hline(page.x_range().shrink(2.0), page.top() + 5.0, line);
+        painter.hline(page.x_range().shrink(2.0), page.top() + 8.0, line);
+    }
+}
+
+fn paint_drop_callout(ui: &egui::Ui, rect: Rect, hovering: bool, current_label: &str) {
+    let painter = ui.painter_at(rect);
+    let inset = rect.shrink(12.0);
+    let border_color = if hovering {
+        theme::PRIMARY_HOVER
+    } else {
+        theme::BORDER_HOVER
+    };
+    let path = [
+        inset.left_top(),
+        inset.right_top(),
+        inset.right_bottom(),
+        inset.left_bottom(),
+        inset.left_top(),
+    ];
+    painter.extend(Shape::dashed_line(
+        &path,
+        Stroke::new(1.3_f32, border_color),
+        7.0,
+        5.0,
+    ));
+
+    let center = inset.center();
+    let icon_center = center + Vec2::new(0.0, -30.0);
+    let accent = if hovering {
+        theme::PRIMARY_HOVER
+    } else {
+        theme::PRIMARY
+    };
+    painter.circle_filled(
+        icon_center,
+        20.0,
+        Color32::from_rgba_unmultiplied(
+            0x3B,
+            0x82,
+            0xF6,
+            if hovering { 0x36 } else { 0x1C },
+        ),
+    );
+    painter.circle_stroke(icon_center, 20.0, Stroke::new(1.0_f32, accent));
+    let arrow = Stroke::new(2.0_f32, accent);
+    painter.line_segment(
+        [
+            icon_center + Vec2::new(0.0, 7.0),
+            icon_center + Vec2::new(0.0, -7.0),
+        ],
+        arrow,
+    );
+    painter.line_segment(
+        [
+            icon_center + Vec2::new(-4.5, -2.5),
+            icon_center + Vec2::new(0.0, -7.0),
+        ],
+        arrow,
+    );
+    painter.line_segment(
+        [
+            icon_center + Vec2::new(4.5, -2.5),
+            icon_center + Vec2::new(0.0, -7.0),
+        ],
+        arrow,
+    );
+
+    let (title, subtitle) = if hovering {
+        (
+            "Drop files or folders here".to_string(),
+            format!("Add them to {current_label}"),
+        )
+    } else {
+        (
+            "This folder is empty".to_string(),
+            "Drop files/folders here, or use Add Files… / Add Folder…".to_string(),
+        )
+    };
+    painter.text(
+        center + Vec2::new(0.0, 6.0),
+        Align2::CENTER_CENTER,
+        title,
+        FontId::new(14.0, FontFamily::Proportional),
+        theme::TEXT,
+    );
+    painter.text(
+        center + Vec2::new(0.0, 27.0),
+        Align2::CENTER_CENTER,
+        subtitle,
+        FontId::new(11.5, FontFamily::Proportional),
+        theme::MUTED,
+    );
 }
 
 impl Default for SdEditor {
@@ -2341,5 +2899,94 @@ mod tests {
             })
             .collect();
         assert!(leftover_tmp.is_empty(), "stale temp files: {leftover_tmp:?}");
+    }
+
+    #[test]
+    fn sd_editor_window_width_stays_stable() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut editor = SdEditor::new();
+        editor.tree.files.insert(
+            "readme.txt".to_string(),
+            SdFile {
+                source: PathBuf::from("/tmp/readme.txt"),
+                size: 4096,
+                origin: EntryOrigin::Staged,
+            },
+        );
+        editor.tree.mkdir(&[], "Documents").unwrap();
+        editor.rename_target = Some("readme.txt".to_string());
+        editor.rename_text = "readme.txt".to_string();
+
+        // A long nested path stresses the breadcrumb toolbar with many pills.
+        let deep_parts: Vec<String> = (0..8)
+            .map(|i| format!("Long folder name segment {i}"))
+            .collect();
+        let mut path: Vec<String> = Vec::new();
+        for part in &deep_parts {
+            editor.tree.mkdir(&path, part).unwrap();
+            path.push(part.clone());
+        }
+        editor
+            .tree
+            .resolve_dir_mut(&path)
+            .unwrap()
+            .files
+            .insert(
+                "an extremely long file name that should truncate inside its name column.txt"
+                    .to_string(),
+                SdFile {
+                    source: PathBuf::from("/tmp/long.txt"),
+                    size: 123456,
+                    origin: EntryOrigin::Existing,
+                },
+            );
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+        let mut settled_width: Option<f32> = None;
+        // 360 frames at 60 FPS is six seconds of continuous layout.
+        for frame in 0..360 {
+            if frame == 120 {
+                editor.current_dir = path.clone();
+                editor.rename_target = None;
+                editor.rename_text.clear();
+            }
+            if frame == 240 {
+                editor.set_error(
+                    "A deliberately long error message checks that wrapped status banners never feed their width back into the modal window layout.",
+                );
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut window_rect = Rect::NOTHING;
+            let _ = ctx.run(input, |ctx| {
+                let mut open = true;
+                let resp = egui::Window::new("SD Image Editor — FAT32")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_size(SD_WINDOW_DEFAULT_SIZE)
+                    .min_size(SD_WINDOW_MIN_SIZE)
+                    .show(ctx, |ui| {
+                        editor.ui_contents(ctx, ui);
+                    });
+                if let Some(resp) = resp {
+                    window_rect = resp.response.rect;
+                }
+            });
+            if frame >= 2 {
+                assert!(window_rect.width() > 0.0, "window not laid out on frame {frame}");
+                match settled_width {
+                    Some(expected) => assert!(
+                        (window_rect.width() - expected).abs() < 0.01,
+                        "window width drifted on frame {frame}: {expected} -> {}",
+                        window_rect.width()
+                    ),
+                    None => settled_width = Some(window_rect.width()),
+                }
+            }
+        }
     }
 }

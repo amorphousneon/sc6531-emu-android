@@ -8,7 +8,7 @@ ARM926EJ-S · ARMv5TE + Thumb-1 · MOCOR / ThreadX · `eframe` / `egui` desktop 
 
 [![Rust](https://img.shields.io/badge/Rust-2024_edition-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Dependencies](https://img.shields.io/badge/deps-eframe_%7C_egui_%7C_serde_%7C_toml-4B8BBE?style=flat-square)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/tests-90_passing-2EA44F?style=flat-square)](#testing)
+[![Tests](https://img.shields.io/badge/tests-97_passing-2EA44F?style=flat-square)](#testing)
 [![Build](https://img.shields.io/badge/build-offline-555555?style=flat-square)]()
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
 
@@ -25,8 +25,8 @@ ARM926EJ-S · ARMv5TE + Thumb-1 · MOCOR / ThreadX · `eframe` / `egui` desktop 
 
 - **Stage 1 — bare-metal `fpdoom` ecosystem (complete):** full chain-boot **`sdboot1.bin → fpmenu.bin → fpdoom.bin / fpj2me.bin`**, running `retris.bin`, Doom 1, and J2ME games (*Blur Racing*, *Assassin's Creed*, *God of War*, …) with write-through FAT32 SDIO0 persistence and dynamic `128×160 ↔ 160×128` LCD geometry.
 - **Stage 2 — stock MOCOR / ThreadX cold boot (interactive):** boots an unmodified 4 MiB **itel it2163 `flash.bin`** from the ARM926EJ-S reset vector through CP15 MMU, demand-paged ZIPDEC LZMA, SFC/LCDC/OSD1 capture-to-memory, and live keypad IRQs into MOCOR's own ISR. Reaches the composited **home screen**, 3×3 Menu, Contacts, and dialer with working D-pad/digit input.
-- **Profile-driven desktop app:** persistent boot profiles (`~/.config/sc6531e-emu/profiles.toml`), a profile editor with native `kdialog`/`zenity` pickers and read-only path validation, and CLI overrides for quick boots.
-- **Toggleable `itel it2163` virtual handset:** procedural rounded matte-black shell with clickable softkeys, Call/End, D-pad/OK, and 3×4 keypad — or bring your own PNG shell overlay from `~/.config/sc6531e-emu/assets/`.
+- **Profile-driven desktop app:** persistent boot profiles (`~/.config/sc6531e-emu/profiles.toml`), a profile editor with native `kdialog`/`zenity` pickers and read-only path validation, leading `~/` expansion, Stage 1 `sdboot1` load/entry parity with `--load-addr 0x40004000`, and CLI overrides for quick boots.
+- **Toggleable `itel it2163` virtual handset:** procedural rounded matte-graphite shell with clickable softkeys, Call/End, D-pad/OK, and 3×4 keypad — or bring your own PNG shell overlay from `~/.config/sc6531e-emu/assets/`.
 - **Interactive FAT32 SD Image Editor:** OpenIV-style virtual browser/editor for SD card images — create or open an image, browse folders, add/rename/delete entries, drag & drop files recursively, then package atomically and attach as the active profile's `sd` extra bin.
 - **Background emulation worker:** the UI never blocks on emulation. CPU + bus run on a dedicated thread behind a double-buffered frame/stat channel with pause, reset, profile reboot, and clean shutdown.
 - **100% native Rust:** custom ARM926EJ-S interpreter core with **no Unicorn, no QEMU, no Python bindings**.
@@ -113,7 +113,7 @@ flowchart LR
 **Build and test (offline):**
 
 ```bash
-# Run the full test suite — 90 unit & integration tests
+# Run the full test suite — 97 unit & integration tests
 cargo test --offline
 
 # Build the optimized release binary
@@ -163,10 +163,10 @@ realtime_syst = true
 show_body = true
 ```
 
-- **Profile editor:** add, duplicate, rename, or delete profiles; toggle `realtime_syst` and `show_body`; add/remove dynamic extra bins. **Save** persists without rebooting; **Save & Reboot** validates paths, writes TOML, and boots a fresh CPU + bus in the worker.
-- **Stage 1 boot:** if `sdboot1` is set it loads there (at `0x1400_0000` by default), otherwise `fpmenu_or_fpdoom` is booted directly. Optional `flash_bin` is loaded read-only as NOR.
+- **Profile editor:** add, duplicate, rename, or delete profiles; toggle `realtime_syst` and `show_body`; add/remove dynamic extra bins. **Save** persists without rebooting; **Save & Reboot** validates paths, writes TOML, and boots a fresh CPU + bus in the worker. Stage 1 load failures are reported inline with the resolved payload path and load address instead of failing silently.
+- **Stage 1 boot:** if `sdboot1` is set it is loaded at internal SRAM `0x4000_4000` and entered there (matching `--bin sdboot1.bin --load-addr 0x40004000`); otherwise `fpmenu_or_fpdoom` is booted directly at the PSRAM alias `0x1400_0000`. Explicit CLI `--load-addr`/`--entry` overrides still take precedence. `sdboot1` chains to `fpmenu` from the SD image, so `fpmenu_or_fpdoom` may be set or empty. Optional `flash_bin` is loaded read-only as NOR, and `extra_bins` slot `sd` uses the same SDIO0 path as `--sd`. Leading `~/` paths are expanded against `$HOME` for boot, validation, status badges, and picker start directories.
 - **Stage 2 boot:** requires `flash_bin`; resets the CPU at `0x0000_0000` and loads the NOR image read-only into memory.
-- **`show_body`** is persisted per profile and can be toggled live from the toolbar. The **Show Body** toggle also remembers your choice in the active matching saved profile when using CLI overrides.
+- **`show_body`** is persisted per profile and can be toggled live from the toolbar; the profile editor's **Show phone body** option remembers your choice in the active matching saved profile when using CLI overrides.
 - **`extra_bins`** entries are `[slot, path]` pairs:
 
 | Slot | Loaded as |
@@ -203,6 +203,7 @@ Unknown slot names fail with an inline error. Optional **shell PNG overlays** ar
 # Stage 1 — chain-boot sdboot1 → fpmenu → Doom 1 / fpj2me (GUI override)
 ./target/release/sc6531e-emu \
   --bin /path/to/sdboot1.bin \
+  --load-addr 0x40004000 \
   --flash /path/to/flash.bin \
   --sd /path/to/fpdoom_sd.img
 
@@ -217,11 +218,11 @@ Unknown slot names fail with an inline error. Optional **shell PNG overlays** ar
   --dump-fb /tmp/flash_recon.ppm
 ```
 
-CLI overrides construct an in-memory profile for that launch and do not overwrite your saved profiles.
+CLI overrides construct an in-memory profile for that launch and do not overwrite your saved profiles. Note that `--bin sdboot1.bin` needs `--load-addr 0x40004000` on the CLI, whereas a Stage 1 GUI profile applies that address automatically when `sdboot1` is configured.
 
 ## GUI Controls
 
-**Toolbar:** profile switcher · **Edit Paths…** · **SD Image…** · **Pause/Resume** · **Reset** · **Show Body: ON/OFF** · **Rotate** · **Layout** · **KeyRot** · **Keys** · live MIPS/FPS/PC/Key HUD.
+**Toolbar (two wrapping rows):** profile switcher · **Edit Paths…** · **SD Image…** · **Pause/Resume** · **Reset** · **Body: ON/OFF** on the first row; **Rotate** · **Layout** · **KeyRot** · **Keys** on the second. The slim monospace status bar below the canvas shows live `MIPS · FPS · PC · Key · profile/CLI` telemetry (with truncation and full hover tooltip) plus inline key hints on wide windows. The matte-graphite theme uses `#111317` canvas, `#171A20` panels, `#20242C` cards, `#3B82F6` accent, rounded 8/6 px cards and controls, and tinted inline status banners.
 
 | Input | Action |
 | :--- | :--- |
@@ -233,20 +234,20 @@ CLI overrides construct an in-memory profile for that launch and do not overwrit
 | `Backspace` | End / Power (PMIC EIC `PBINT`) |
 | `0`–`9` | Numeric keypad |
 | `-` / `=` | `*` / `#` |
-| `F2` | Cycle **Rotate** (`0°`, `90° CW`, `180°`, `90° CCW`) |
+| `F2` | Cycle **Rotate** (`0°`, `90° CW`, `180°`, `90° CCW`) — rotates the whole handset shell, LCD texture, and virtual-key hitboxes together while keeping legends upright |
 | `F3` | Cycle **Layout** (`Auto`, `128×160`, `160×128`) |
 | `F4` | Cycle **KeyRot** (`Auto`, `0°`, `90° CW`, `180°`, `90° CCW`) |
 | `Keys` button | Cycle key sensitivity (`Normal`, `Slow (Menu)`, `Tap Only`) |
 
-With **Show Body** on, the procedural matte-black itel it2163 shell frames the LCD; with it off, the LCD is shown centered and aspect-preserved with nearest-neighbor scaling. Keyboard and virtual buttons share the same key pipeline, so both inject identical scan codes into the emulated keypad.
+With **Body: ON**, the procedural matte-graphite it2163 shell — layered gunmetal rim, recessed earpiece slot, smoked-glass LCD bezel, sculpted D-pad ring/OK dome, dark slate Soft/Call/End keys with vector handset icons, and sculpted 3×4 keypad with dim T9 sub-labels — frames the LCD; with it off, the LCD is shown centered and aspect-preserved with nearest-neighbor scaling and a subtle bezel. Hover brightens keys, pressed keys (pointer or keyboard) shift down 1 px with an inner accent glow, and keyboard and virtual buttons share the same key pipeline, so both inject identical scan codes into the emulated keypad.
 
 ## SD Image Editor (FAT32)
 
 Open the editor from the toolbar **SD Image…** button or **Edit Profiles & Paths → SD Image Editor…**. It provides an OpenIV-style virtual browse/edit workflow on top of `dosfstools`/`mtools` without adding any Rust dependencies:
 
-- **New Image:** choose 32 / 64 / 128 MB (or a custom 32–2048 MB size) and start with an empty staged tree.
+- **New Image:** pick a 32 / 64 / 128 MB preset chip or enter a custom 32–2048 MB size and start with an empty staged tree.
 - **Open Existing .img…:** pick an MBR-partitioned or superfloppy FAT32 image with `kdialog`/`zenity`. The first 512 bytes are inspected to tell an MBR partition table apart from a raw FAT boot sector; MBR images use the partition's starting LBA (`mcopy -s -i image@@offset`), while superfloppy images use `-i image`. Extraction is **read-only** into a temporary staging folder, then listed with folder navigation. The source image is not modified.
-- **Browse & edit:** breadcrumb bar + **Up** navigation, folder/file rows with recursive size, subfolder counts, and `existing` vs `newly staged` source status; **New Folder**, **Rename**, and **Delete** actions for the current directory.
+- **Browse & edit:** card-grouped bar with **Up** + clickable breadcrumb pills in a bounded horizontal strip (deep paths never widen the window), an explorer-style scrolling table (`Name`, `Type`, `Size`, `Origin`, `Actions` with alternating rows, hover highlight, folder/file icons, recursive size/subfolder counts, and `existing` vs `newly staged` badges), and **New Folder**, **Rename**, **Delete** actions. An empty folder or an active drag shows a dashed drop-zone callout, and status/task feedback appears in a tinted banner above the fixed footer (**Close**, **Package**, **Package & Attach to Profile (sd)**).
 - **Add content:** **Add Files…** / **Add Folder…** native pickers, or drag & drop files/folders from your file manager into the current folder (subdirectories preserved recursively; a subtle drop-zone highlight appears while hovering files).
 - **Choose Save Location:** editable output `.img` path + **Save As…** (`kdialog --getsavefilename` / `zenity --file-selection --save`), defaulting to `~/.local/share/sc6531e-emu/sd.img`.
 - **Package:** runs on a background thread and writes a fresh disk image: a 512-byte MBR at sector 0 with one primary W95 FAT32 LBA partition (type `0x0C`, start LBA `2048`), a FAT32 filesystem formatted only inside partition 1 (`mkfs.vfat`/`mkfs.fat`/`mformat`), and `mmd`/`mcopy -i <temp>@@1048576` populating that partition. The finished image is atomically renamed over the output path; the existing `.img` is never touched until you explicitly click Package.
@@ -263,7 +264,7 @@ cargo build --offline --release
 
 | Suite | Tests | Covers |
 | :--- | ---: | :--- |
-| `lib` (`src/`) | 33 | CPU helpers, controller/display, profile persistence, GUI input bridging, worker boot/reboot/publish, virtual body pointer handling, SD editor virtual tree/MBR FAT32 mtools packaging and cleanup |
+| `lib` (`src/`) | 40 | CPU helpers, controller/display, profile persistence, GUI input bridging, worker boot/reboot/publish, virtual body pointer handling, SD editor virtual tree/MBR FAT32 mtools packaging and cleanup |
 | `armv5te` | 10 | ARMv5TE/Thumb decoding, DSP ops, CP15 MMU/abort semantics |
 | `sc6531e_bus` | 46 | Peripherals, LCDC/CAP/OSD1, SFC, SDIO, keypad queues/IRQs, timers, AON/ADI/DSP handshakes |
 | `single_step` | 1 | Optional SingleStepTests/ARM7TDMI harness (runs when JSON vectors are present, skips otherwise) |
@@ -276,7 +277,7 @@ src/
 ├── bus/          SC6531E memory map + bus wiring
 ├── periph/       LCDC/GC9106, SFC, SDIO, keypad, timers, ADI/PMIC, DSP, ZIPDEC…
 ├── config/       Profile/BootMode model + XDG profile store
-├── ui/           egui app, SD image editor, background worker, it2163 shell, native dialogs
+├── ui/           egui app, matte-graphite theme, SD image editor, background worker, it2163 shell, native dialogs
 └── main.rs       CLI parsing, headless/recon runner, GUI startup
 tests/            ARMv5TE, bus/peripheral, single-step integration tests
 examples/         Keypad/keymap diagnostics

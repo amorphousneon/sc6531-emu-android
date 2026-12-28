@@ -3,5 +3,5 @@
 pub mod profiles;
 
 pub use profiles::{
-    BootMode, Profile, ProfileStore, assets_dir, config_dir, profiles_path,
+    BootMode, Profile, ProfileStore, assets_dir, config_dir, expand_tilde_path, profiles_path,
 };
