@@ -68,6 +68,42 @@ pub trait Bus {
     fn fiq_pending(&self) -> bool {
         false
     }
+
+    /// Whether this bus supports the CPU decoded-instruction cache.
+    ///
+    /// Buses that can execute self-modifying / dynamically loaded code should
+    /// return `true` and implement the epoch + page-marking hooks below.
+    /// Default is `false` so simple test buses keep exact fetch semantics.
+    #[inline]
+    fn code_cache_supported(&self) -> bool {
+        false
+    }
+
+    /// Global epoch bumped whenever a write may have modified cached code.
+    ///
+    /// Cached instructions store this value and are re-decoded when it changes.
+    #[inline]
+    fn code_epoch(&self) -> u32 {
+        0
+    }
+
+    /// Mark the 4 KiB page containing `addr` as holding cached instructions.
+    ///
+    /// Implementations use this to avoid bumping [`Self::code_epoch`] on stores
+    /// to ordinary data pages.
+    #[inline]
+    fn mark_code_page(&mut self, _addr: u32) {}
+
+    /// Fast instruction fetch (defaults to the normal word/halfword reads).
+    #[inline]
+    fn fetch16(&mut self, addr: u32) -> u16 {
+        self.read16(addr)
+    }
+
+    #[inline]
+    fn fetch32(&mut self, addr: u32) -> u32 {
+        self.read32(addr)
+    }
 }
 
 /// Memory access kind passed into the Stage 2 MMU translation hook.
@@ -176,6 +212,21 @@ impl<B: Bus, F: FnMut(&str)> Bus for TraceBus<B, F> {
     }
     fn fiq_pending(&self) -> bool {
         self.inner.fiq_pending()
+    }
+    fn code_cache_supported(&self) -> bool {
+        self.inner.code_cache_supported()
+    }
+    fn code_epoch(&self) -> u32 {
+        self.inner.code_epoch()
+    }
+    fn mark_code_page(&mut self, addr: u32) {
+        self.inner.mark_code_page(addr)
+    }
+    fn fetch16(&mut self, addr: u32) -> u16 {
+        self.inner.fetch16(addr)
+    }
+    fn fetch32(&mut self, addr: u32) -> u32 {
+        self.inner.fetch32(addr)
     }
 }
 

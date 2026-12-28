@@ -399,11 +399,13 @@ impl Worker {
                         machine.bus.flush_pending_ticks();
                         machine.bus.timer.sync_realtime();
                     }
-                    for _ in 0..STEP_CHUNK {
+                    let mut chunk_steps = 0usize;
+                    while chunk_steps < STEP_CHUNK {
                         machine.bus.current_pc = machine.cpu.pc();
-                        let cyc = machine.cpu.step(&mut machine.bus);
+                        let (executed, cyc) = machine.cpu.step_block(&mut machine.bus);
                         machine.bus.tick_deferred(cyc);
-                        steps += 1;
+                        chunk_steps += executed.max(1) as usize;
+                        steps += executed as u64;
                         if machine.cpu.cp15.take_wfi() {
                             machine.bus.flush_pending_ticks();
                             if !realtime && machine.bus.timer.syst_cycles_per_ms != 208_000 {

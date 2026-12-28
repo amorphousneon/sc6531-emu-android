@@ -22,6 +22,24 @@ pub const CP15_CONTROL_RESET: u32 = 0x0005_0078;
 
 const TLB_SIZE: usize = 256;
 
+// Packed TLB entry layout (u64):
+//   high 32 bits: tag = bit31 valid | virtual page number (VA >> 12, 20 bits)
+//   low  32 bits: physical page base in bits 12..32, plus low flag bits:
+//     bits 0..4  permission mask (bit0 user R, bit1 user W,
+//                bit2 privileged R, bit3 privileged W)
+//     bit  4     is_page (for permission/domain fault status)
+//     bit  5     domain fault (DACR entry 0b00 or reserved 0b10)
+//     bits 6..10 domain number (for fault status)
+const TLB_VA_MASK: u32 = 0x000F_FFFF;
+const TLB_TAG_VALID: u32 = 1 << 31;
+const TLB_PERM_USER_R: u32 = 1 << 0;
+const TLB_PERM_USER_W: u32 = 1 << 1;
+const TLB_PERM_PRIV_R: u32 = 1 << 2;
+const TLB_PERM_PRIV_W: u32 = 1 << 3;
+const TLB_IS_PAGE: u32 = 1 << 4;
+const TLB_DOMAIN_FAULT: u32 = 1 << 5;
+const TLB_DOMAIN_SHIFT: u32 = 6;
+
 /// ARMv5TE FSR status codes.
 const FSR_SECTION_TRANSLATION: u8 = 0b0101;
 const FSR_PAGE_TRANSLATION: u8 = 0b0111;
@@ -62,10 +80,66 @@ pub struct Cp15 {
     pub fcse_pid: u32,
     /// `c13, c0, 1`: Context ID register.
     pub context_id: u32,
-    /// Direct-mapped 4 KiB TLB (lazily allocated when MMU turns on; zero cost in Stage 1).
-    tlb: Option<Box<[TlbEntry; TLB_SIZE]>>,
+    /// Direct-mapped 4 KiB TLB packed into `u64` entries (lazily allocated
+    /// when the MMU turns on; zero cost while `M == 0`).
+    tlb: Option<Box<[u64; TLB_SIZE]>>,
+    /// Bumped whenever translation mappings or permissions may have changed.
+    /// The CPU decoded-instruction cache uses this to invalidate cached fetch
+    /// mappings without translating the fetch PC on every cached step.
+    translation_epoch: u32,
     /// Set by `MCR p15, 0, rX, c7, c0, 4` (ARM926EJ-S Wait For Interrupt).
     pub wfi_pending: bool,
+    pub dbg_tlb_hit: u64,
+    pub dbg_tlb_miss: u64,
+}
+
+impl Cp15 {
+    /// Compute the 4-bit read/write permission mask for an AP value under
+    /// the current `S`/`R` control bits.
+    #[inline]
+    fn ap_perm_mask(&self, ap: u8) -> u32 {
+        let mut m = 0;
+        if self.ap_allows(ap, AccessType::Read, false) {
+            m |= TLB_PERM_USER_R;
+        }
+        if self.ap_allows(ap, AccessType::Write, false) {
+            m |= TLB_PERM_USER_W;
+        }
+        if self.ap_allows(ap, AccessType::Read, true) {
+            m |= TLB_PERM_PRIV_R;
+        }
+        if self.ap_allows(ap, AccessType::Write, true) {
+            m |= TLB_PERM_PRIV_W;
+        }
+        m
+    }
+
+    fn pack_tlb(&self, e: TlbEntry, vaddr: u32) -> u64 {
+        let dom_perm = (self.domain_access >> ((e.domain as u32) * 2)) & 0b11;
+        let (perms, domain_fault) = match dom_perm {
+            0b11 => (0b1111, false),
+            0b01 => {
+                let ap = if e.is_small_subpage {
+                    let sub = ((vaddr >> 10) & 0b11) * 2;
+                    (e.ap_bits >> sub) & 0b11
+                } else if e.is_large_subpage {
+                    let sub = ((vaddr >> 14) & 0b11) * 2;
+                    (e.ap_bits >> sub) & 0b11
+                } else {
+                    e.ap_bits & 0b11
+                };
+                (self.ap_perm_mask(ap), false)
+            }
+            _ => (0, true),
+        };
+        let low = ((e.pa_page & 0x000F_FFFF) << 12)
+            | perms
+            | ((e.is_page as u32) << 4)
+            | ((domain_fault as u32) << 5)
+            | ((e.domain as u32 & 0xF) << TLB_DOMAIN_SHIFT);
+        let high = TLB_TAG_VALID | (e.va_page & TLB_VA_MASK);
+        ((high as u64) << 32) | low as u64
+    }
 }
 
 impl Cp15 {
@@ -80,7 +154,10 @@ impl Cp15 {
             fcse_pid: 0,
             context_id: 0,
             tlb: None,
+            translation_epoch: 0,
             wfi_pending: false,
+            dbg_tlb_hit: 0,
+            dbg_tlb_miss: 0,
         }
     }
 
@@ -107,11 +184,16 @@ impl Cp15 {
 
     #[inline]
     pub fn flush_tlb(&mut self) {
+        self.translation_epoch = self.translation_epoch.wrapping_add(1);
         if let Some(tlb) = &mut self.tlb {
-            for entry in tlb.iter_mut() {
-                entry.valid = false;
-            }
+            tlb.fill(0);
         }
+    }
+
+    /// Monotonic epoch for cached virtual-to-physical instruction mappings.
+    #[inline(always)]
+    pub const fn translation_epoch(&self) -> u32 {
+        self.translation_epoch
     }
 
     /// Whether the MMU (`control[0]`) is currently enabled.
@@ -163,7 +245,13 @@ impl Cp15 {
                 self.ttbr = val;
                 self.flush_tlb();
             }
-            (0, 3, 0, 0) => self.domain_access = val,
+            (0, 3, 0, 0) => {
+                if self.domain_access != val {
+                    self.domain_access = val;
+                    // Cached TLB entries bake in the domain permissions.
+                    self.flush_tlb();
+                }
+            }
             (0, 5, 0, 0) => self.dfsr = val,
             (0, 5, 0, 1) => self.ifsr = val,
             (0, 6, 0, 0) => self.far = val,
@@ -173,7 +261,12 @@ impl Cp15 {
             (0, 7, _, _) => {}
             // TLB invalidate ops (c8): flush TLB.
             (0, 8, _, _) => self.flush_tlb(),
-            (0, 13, 0, 0) => self.fcse_pid = val,
+            (0, 13, 0, 0) => {
+                if self.fcse_pid != val {
+                    self.fcse_pid = val;
+                    self.flush_tlb();
+                }
+            }
             (0, 13, 0, 1) => self.context_id = val,
             _ => {}
         }
@@ -194,24 +287,81 @@ impl Cp15 {
         if !self.mmu_enabled() {
             return Ok(vaddr);
         }
+        self.translate_enabled(bus, vaddr, access, privileged)
+    }
 
+    /// Translation fast path for callers that already know the MMU is enabled.
+    ///
+    /// TLB hits check the packed tag and permission bit in a handful of
+    /// instructions; misses fall back to the page-table walker.
+    #[inline(always)]
+    pub fn translate_enabled(
+        &mut self,
+        bus: &mut impl Bus,
+        vaddr: u32,
+        access: AccessType,
+        privileged: bool,
+    ) -> Result<u32, TranslationFault> {
         let va_page = vaddr >> 12;
         let idx = (va_page as usize) & (TLB_SIZE - 1);
         if let Some(tlb) = &self.tlb {
-            let cached = tlb[idx];
-            if cached.valid && cached.va_page == va_page {
-                return self.check_and_finish(vaddr, access, privileged, cached);
+            let entry = tlb[idx];
+            let tag = (entry >> 32) as u32;
+            if tag == (TLB_TAG_VALID | (va_page & TLB_VA_MASK)) {
+                let low = entry as u32;
+                let need = 1u32
+                    << ((privileged as u32) << 1 | (access == AccessType::Write) as u32);
+                if (low & need) != 0 {
+                    return Ok((low & 0xFFFF_F000) | (vaddr & 0xFFF));
+                }
+                return Err(self.perm_fault(vaddr, access, low));
             }
         }
+        self.translate_miss(bus, vaddr, access, privileged)
+    }
 
+    #[inline(never)]
+    fn translate_miss(
+        &mut self,
+        bus: &mut impl Bus,
+        vaddr: u32,
+        access: AccessType,
+        privileged: bool,
+    ) -> Result<u32, TranslationFault> {
         let entry = self.walk_table(bus, vaddr, access)?;
         if entry.valid {
+            let packed = self.pack_tlb(entry, vaddr);
+            let idx = ((vaddr >> 12) as usize) & (TLB_SIZE - 1);
             let tlb = self
                 .tlb
-                .get_or_insert_with(|| Box::new([TlbEntry::default(); TLB_SIZE]));
-            tlb[idx] = entry;
+                .get_or_insert_with(|| Box::new([0u64; TLB_SIZE]));
+            tlb[idx] = packed;
         }
         self.check_and_finish(vaddr, access, privileged, entry)
+    }
+
+    #[inline(never)]
+    fn perm_fault(&self, vaddr: u32, access: AccessType, low: u32) -> TranslationFault {
+        let is_page = (low & TLB_IS_PAGE) != 0;
+        let domain_fault = (low & TLB_DOMAIN_FAULT) != 0;
+        let domain = ((low >> TLB_DOMAIN_SHIFT) & 0xF) as u8;
+        let fsr_status = if domain_fault {
+            if is_page {
+                FSR_PAGE_DOMAIN
+            } else {
+                FSR_SECTION_DOMAIN
+            }
+        } else if is_page {
+            FSR_PAGE_PERMISSION
+        } else {
+            FSR_SECTION_PERMISSION
+        };
+        TranslationFault {
+            vaddr,
+            access,
+            fsr_status,
+            domain,
+        }
     }
 
     /// Record a translation/permission fault into `DFSR`/`IFSR` and `FAR`.

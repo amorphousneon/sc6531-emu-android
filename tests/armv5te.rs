@@ -2,14 +2,25 @@
 
 use sc6531e_emu::bus::Bus;
 use sc6531e_emu::cpu::{Cpu, Cpsr, Mode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 struct MemBus {
     bytes: HashMap<u32, u8>,
+    cache: bool,
+    code_epoch: u32,
+    code_pages: HashSet<u32>,
+    irq_line: bool,
+    fiq_line: bool,
 }
 
 impl MemBus {
+    fn with_cache() -> Self {
+        Self {
+            cache: true,
+            ..Default::default()
+        }
+    }
     fn put_arm(&mut self, addr: u32, instr: u32) {
         self.write32(addr, instr);
     }
@@ -33,6 +44,9 @@ impl Bus for MemBus {
         lo | (hi << 16)
     }
     fn write8(&mut self, addr: u32, val: u8) {
+        if self.cache && self.code_pages.contains(&(addr & !0xFFF)) {
+            self.code_epoch = self.code_epoch.wrapping_add(1);
+        }
         self.bytes.insert(addr, val);
     }
     fn write16(&mut self, addr: u32, val: u16) {
@@ -43,6 +57,46 @@ impl Bus for MemBus {
         self.write16(addr, val as u16);
         self.write16(addr.wrapping_add(2), (val >> 16) as u16);
     }
+    fn irq_pending(&self) -> bool {
+        self.irq_line
+    }
+    fn fiq_pending(&self) -> bool {
+        self.fiq_line
+    }
+    fn code_cache_supported(&self) -> bool {
+        self.cache
+    }
+    fn code_epoch(&self) -> u32 {
+        self.code_epoch
+    }
+    fn mark_code_page(&mut self, addr: u32) {
+        if self.cache {
+            self.code_pages.insert(addr & !0xFFF);
+        }
+    }
+}
+
+fn run_until_pc(cpu: &mut Cpu, bus: &mut MemBus, target: u32, block: bool) -> u64 {
+    let mut executed = 0u64;
+    while cpu.pc() != target && !cpu.halted && executed < 1_000_000 {
+        if block {
+            let (n, _) = cpu.step_block(bus);
+            assert!(n > 0, "step_block must make progress");
+            executed += n as u64;
+        } else {
+            cpu.step(bus);
+            executed += 1;
+        }
+    }
+    assert_eq!(cpu.pc(), target, "program did not reach stop PC");
+    executed
+}
+
+fn assert_cpu_state_eq(a: &Cpu, b: &Cpu, context: &str) {
+    assert_eq!(a.regs, b.regs, "{context}: registers");
+    assert_eq!(a.cpsr.raw(), b.cpsr.raw(), "{context}: CPSR");
+    assert_eq!(a.cycles, b.cycles, "{context}: cycles");
+    assert_eq!(a.halted, b.halted, "{context}: halted");
 }
 
 #[test]
@@ -398,4 +452,204 @@ fn data_abort_restores_ldmia_base_register() {
         "ARM926EJ-S Base Restored Abort Model must preserve r1 on LDMIA fault"
     );
     assert_eq!(cpu.reg(3), 0x1111_1111, "destination register must remain unchanged on fault");
+}
+
+#[test]
+fn block_cache_matches_single_step_thumb_loop() {
+    // Thumb program: r0=0, r1=3, r2=5, then loop { r0 += r1; r2 -= 1; BNE loop },
+    // followed by a slow SWI sentinel so block execution stops exactly at 0x100E.
+    let build = || {
+        let mut bus = MemBus::with_cache();
+        bus.put_thumb(0x1000, 0x2000); // MOVS r0, #0
+        bus.put_thumb(0x1002, 0x2103); // MOVS r1, #3
+        bus.put_thumb(0x1004, 0x2205); // MOVS r2, #5
+        bus.put_thumb(0x1006, 0x1840); // ADDS r0, r0, r1
+        bus.put_thumb(0x1008, 0x3A01); // SUBS r2, #1
+        bus.put_thumb(0x100A, 0xD1FC); // BNE 0x1006
+        bus.put_thumb(0x100C, 0x3001); // ADDS r0, #1 (post-loop)
+        bus.put_thumb(0x100E, 0xDF00); // SWI sentinel (slow)
+        let mut cpu = Cpu::new();
+        cpu.reset(0x1000, 0x2000);
+        cpu.set_cpsr(Cpsr(Cpsr::T_BIT | Mode::System.bits()));
+        (cpu, bus)
+    };
+
+    let (mut cpu_single, mut bus_single) = build();
+    let n_single = run_until_pc(&mut cpu_single, &mut bus_single, 0x100E, false);
+
+    let (mut cpu_block, mut bus_block) = build();
+    let n_block = run_until_pc(&mut cpu_block, &mut bus_block, 0x100E, true);
+
+    assert_eq!(n_single, n_block, "block mode must execute the same instructions");
+    assert_eq!(n_single, 3 + 5 * 3 + 1);
+    assert_cpu_state_eq(&cpu_single, &cpu_block, "thumb loop");
+    assert_eq!(cpu_block.reg(0), 5 * 3 + 1);
+}
+
+#[test]
+fn block_cache_matches_single_step_arm_loop_and_conditional() {
+    // ARM program: r0=0, r1=3, loop { r0 += r1; r1 -= 1; CMP r1,#0; BNE loop },
+    // then an unconditional branch target that is a slow SWI sentinel.
+    let build = || {
+        let mut bus = MemBus::with_cache();
+        bus.put_arm(0x2000, 0xE3A0_0000); // MOV r0, #0
+        bus.put_arm(0x2004, 0xE3A0_1003); // MOV r1, #3
+        bus.put_arm(0x2008, 0xE080_0001); // ADD r0, r0, r1
+        bus.put_arm(0x200C, 0xE241_1001); // SUB r1, r1, #1
+        bus.put_arm(0x2010, 0xE351_0000); // CMP r1, #0
+        bus.put_arm(0x2014, 0x1AFF_FFFB); // BNE 0x2008
+        bus.put_arm(0x2018, 0xEF00_0000); // SWI sentinel (slow)
+        let mut cpu = Cpu::new();
+        cpu.reset(0x2000, 0x2000);
+        cpu.set_cpsr(Cpsr(Mode::System.bits()));
+        (cpu, bus)
+    };
+
+    let (mut cpu_single, mut bus_single) = build();
+    let n_single = run_until_pc(&mut cpu_single, &mut bus_single, 0x2018, false);
+
+    let (mut cpu_block, mut bus_block) = build();
+    let n_block = run_until_pc(&mut cpu_block, &mut bus_block, 0x2018, true);
+
+    assert_eq!(n_single, n_block, "block mode must execute the same instructions");
+    assert_eq!(n_single, 2 + 3 * 4);
+    assert_cpu_state_eq(&cpu_single, &cpu_block, "arm loop");
+    assert_eq!(cpu_block.reg(0), 6);
+}
+
+#[test]
+fn block_cache_observes_self_modifying_thumb_store() {
+    // STRH r0, [r1, r2] rewrites the following instruction (MOVS r3,#1 -> MOVS r3,#7).
+    let build = || {
+        let mut bus = MemBus::with_cache();
+        bus.put_thumb(0x1000, 0x5288); // STRH r0, [r1, r2]
+        bus.put_thumb(0x1002, 0x2301); // MOVS r3, #1 (patched at runtime)
+        bus.put_thumb(0x1004, 0xDF00); // SWI sentinel (slow)
+        let mut cpu = Cpu::new();
+        cpu.reset(0x1000, 0x2000);
+        cpu.set_cpsr(Cpsr(Cpsr::T_BIT | Mode::System.bits()));
+        cpu.set_reg(0, 0x2307); // MOVS r3, #7
+        cpu.set_reg(1, 0x1002);
+        cpu.set_reg(2, 0);
+        cpu.set_reg(3, 0);
+        (cpu, bus)
+    };
+
+    let (mut cpu_single, mut bus_single) = build();
+    let n_single = run_until_pc(&mut cpu_single, &mut bus_single, 0x1004, false);
+
+    let (mut cpu_block, mut bus_block) = build();
+    let n_block = run_until_pc(&mut cpu_block, &mut bus_block, 0x1004, true);
+
+    assert_eq!(n_single, n_block);
+    assert_eq!(n_single, 2, "store plus patched instruction");
+    assert_eq!(cpu_block.reg(3), 7, "must execute newly stored instruction");
+    assert_cpu_state_eq(&cpu_single, &cpu_block, "self-modifying store");
+}
+
+#[test]
+fn block_cache_takes_pending_irq_like_single_step() {
+    let build = || {
+        let mut bus = MemBus::with_cache();
+        bus.put_arm(0x1000, 0xE3A0_0001); // MOV r0, #1
+        bus.put_arm(0x1004, 0xE3A0_1002); // MOV r1, #2
+        bus.put_arm(0x1008, 0xEF00_0000); // SWI sentinel (slow)
+        let mut cpu = Cpu::new();
+        cpu.reset(0x1000, 0x2000);
+        cpu.set_cpsr(Cpsr(Mode::System.bits())); // I=0
+        (cpu, bus)
+    };
+
+    // Single-step and block execution must both enter the IRQ vector at 0x18
+    // before executing the instruction at 0x1000.
+    let (mut cpu_single, mut bus_single) = build();
+    bus_single.irq_line = true;
+    let cyc_single = cpu_single.step(&mut bus_single);
+    let (mut cpu_block, mut bus_block) = build();
+    bus_block.irq_line = true;
+    let (n_block, cyc_block) = cpu_block.step_block(&mut bus_block);
+
+    assert_eq!(n_block, 1);
+    assert_eq!(cyc_single, cyc_block);
+    assert_eq!(cpu_single.pc(), 0x18);
+    assert_cpu_state_eq(&cpu_single, &cpu_block, "pending IRQ");
+
+    // With I=1 the pending line must not be taken.
+    let (mut cpu_masked, mut bus_masked) = build();
+    bus_masked.irq_line = true;
+    cpu_masked.set_cpsr(Cpsr(Mode::System.bits() | Cpsr::I_BIT));
+    let (n, _) = cpu_masked.step_block(&mut bus_masked);
+    assert_eq!(n, 2, "masked IRQ executes the whole straight-line block");
+    assert_eq!(cpu_masked.pc(), 0x1008);
+    assert_eq!(cpu_masked.reg(0), 1);
+}
+
+#[test]
+fn block_cache_preserves_base_restored_data_abort() {
+    let build = || {
+        let mut bus = MemBus::with_cache();
+        // Identity-map section 0 (code + exception vectors), leave 0x5000_0000 unmapped.
+        let l1_base = 0x0001_0000u32;
+        bus.write32(l1_base, 0x0000_0000 | (3 << 10) | 0b10);
+        bus.put_arm(0x1000, 0xE5B0_1004); // LDR r1, [r0, #4]! (writeback)
+        bus.put_arm(0x1004, 0xE282_2004); // ADD r2, r2, #4 (must not run)
+        bus.put_arm(0x0000_0010, 0xE3A0_3009); // DataAbort handler: MOV r3,#9
+        bus.put_arm(0x0000_0014, 0xEAFF_FFFE); // B .
+        let mut cpu = Cpu::new();
+        cpu.reset(0x1000, 0x2000);
+        cpu.set_cpsr(Cpsr(Mode::System.bits()));
+        cpu.set_reg(0, 0x5000_0000);
+        cpu.set_reg(1, 0x1234_5678);
+        cpu.set_reg(2, 0);
+        cpu.set_reg(3, 0);
+        cpu.cp15.write(0, 2, 0, 0, l1_base);
+        cpu.cp15.write(0, 3, 0, 0, 0b01);
+        cpu.cp15.write(0, 8, 7, 0, 0);
+        let cr = cpu.cp15.read(0, 1, 0, 0);
+        cpu.cp15.write(0, 1, 0, 0, cr | 1); // enable MMU, low vectors
+        (cpu, bus)
+    };
+
+    let (mut cpu_single, mut bus_single) = build();
+    let n_single = run_until_pc(&mut cpu_single, &mut bus_single, 0x10, false);
+
+    let (mut cpu_block, mut bus_block) = build();
+    let n_block = run_until_pc(&mut cpu_block, &mut bus_block, 0x10, true);
+
+    assert_eq!(n_single, 1);
+    assert_eq!(n_block, 1);
+    assert_eq!(cpu_block.reg(0), 0x5000_0000, "base writeback must be undone");
+    assert_eq!(cpu_block.reg(1), 0x1234_5678, "destination must be unchanged");
+    assert_eq!(cpu_block.cp15.far, 0x5000_0004);
+    assert_eq!(cpu_block.cp15.dfsr & 0xF, 0b0101);
+    assert_cpu_state_eq(&cpu_single, &cpu_block, "data abort");
+}
+
+#[test]
+fn cached_single_and_block_match_uncached_mul_pc_operand() {
+    // ARM `MUL r0, r15, r1` uses PC as Rm and must route to the slow path so
+    // cached execution sees the same PC+8 operand as uncached execution.
+    let build = |cache: bool| {
+        let mut bus = if cache { MemBus::with_cache() } else { MemBus::default() };
+        bus.put_arm(0x1000, 0xE000_019F); // MUL r0, r15, r1 (Rd=0, Rs=1, Rm=15)
+        bus.put_arm(0x1004, 0xEF00_0000); // SWI sentinel
+        let mut cpu = Cpu::new();
+        cpu.reset(0x1000, 0x2000);
+        cpu.set_cpsr(Cpsr(Mode::System.bits()));
+        cpu.set_reg(0, 0xAAAA_AAAA);
+        cpu.set_reg(1, 3);
+        (cpu, bus)
+    };
+
+    let (mut cpu_uncached, mut bus_uncached) = build(false);
+    run_until_pc(&mut cpu_uncached, &mut bus_uncached, 0x1004, false);
+
+    let (mut cpu_cached, mut bus_cached) = build(true);
+    run_until_pc(&mut cpu_cached, &mut bus_cached, 0x1004, false);
+
+    let (mut cpu_block, mut bus_block) = build(true);
+    run_until_pc(&mut cpu_block, &mut bus_block, 0x1004, true);
+
+    assert_cpu_state_eq(&cpu_uncached, &cpu_cached, "cached MUL PC");
+    assert_cpu_state_eq(&cpu_uncached, &cpu_block, "block MUL PC");
 }

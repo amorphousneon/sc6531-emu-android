@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 /// Maximum CPU cycles accumulated before deferred peripheral timers are stepped.
 /// All instructions report at least one cycle, bounding delivery latency to at
 /// most this many instructions while removing per-instruction timer math.
-const DEFERRED_TICK_BATCH_CYCLES: u32 = 128;
+const DEFERRED_TICK_BATCH_CYCLES: u32 = 512;
 
 pub struct Sc6531eBus {
     pub nor: Vec<u8>,
@@ -61,6 +61,22 @@ pub struct Sc6531eBus {
     pending_cycles: u32,
     /// Last timer IRQ bitmask pushed into `intc0`.
     timer_irq_bits: u32,
+    /// Global epoch bumped when a write touches a page holding cached code.
+    code_epoch: u32,
+    /// Temporary diagnostic switch to disable the decoded cache.
+    pub disable_code_cache: bool,
+    pub dbg_mmio_r: u64,
+    pub dbg_mmio_w: u64,
+    pub dbg_lcdc_copies: u64,
+    pub dbg_window_w: u64,
+    pub dbg_window_r: u64,
+    pub dbg_timer_flushes: u64,
+    pub dbg_sdio: u64,
+    pub dbg_zip: u64,
+    /// Per-4 KiB-page marks for PSRAM (1024 pages) holding cached code.
+    psram_code_pages: [bool; mem_map::PSRAM_SIZE >> 12],
+    /// Bitset of SRAM 4 KiB pages marked as containing cached code (32 pages).
+    sram_code_pages: u64,
     unhandled_seen: HashSet<(u32, u32, bool)>,
     pub unhandled_log: Vec<String>,
 }
@@ -109,8 +125,45 @@ impl Sc6531eBus {
             debug_log: false,
             pending_cycles: 0,
             timer_irq_bits: 0,
+            code_epoch: 0,
+            disable_code_cache: false,
+            dbg_mmio_r: 0,
+            dbg_mmio_w: 0,
+            dbg_lcdc_copies: 0,
+            dbg_window_w: 0,
+            dbg_window_r: 0,
+            dbg_timer_flushes: 0,
+            dbg_sdio: 0,
+            dbg_zip: 0,
+            psram_code_pages: [false; mem_map::PSRAM_SIZE >> 12],
+            sram_code_pages: 0,
             unhandled_seen: HashSet::new(),
             unhandled_log: Vec::new(),
+        }
+    }
+
+    /// Invalidate all cached decoded instructions.
+    #[inline]
+    fn invalidate_code(&mut self) {
+        self.code_epoch = self.code_epoch.wrapping_add(1);
+    }
+
+    #[inline(always)]
+    fn note_psram_code_write(&mut self, off: usize) {
+        let page = (off >> 12) & (mem_map::PSRAM_SIZE / 4096 - 1);
+        if self.psram_code_pages[page] {
+            self.psram_code_pages[page] = false;
+            self.code_epoch = self.code_epoch.wrapping_add(1);
+        }
+    }
+
+    #[inline(always)]
+    fn note_sram_code_write(&mut self, off: usize) {
+        let page = off >> 12;
+        let mask = 1u64 << (page & 63);
+        if (self.sram_code_pages & mask) != 0 {
+            self.sram_code_pages &= !mask;
+            self.code_epoch = self.code_epoch.wrapping_add(1);
         }
     }
 
@@ -118,6 +171,7 @@ impl Sc6531eBus {
     pub fn load_flash(&mut self, data: &[u8]) {
         let len = data.len().min(mem_map::NOR_SIZE);
         self.nor[..len].copy_from_slice(&data[..len]);
+        self.invalidate_code();
     }
 
     /// Load a payload binary directly into PSRAM (or alias `0x1400_0000`) or SRAM.
@@ -131,6 +185,7 @@ impl Sc6531eBus {
                 ));
             }
             self.psram[off..end].copy_from_slice(data);
+            self.invalidate_code();
             Ok(())
         } else if (mem_map::SRAM_BASE..mem_map::SRAM_BASE + mem_map::SRAM_SIZE as u32)
             .contains(&addr)
@@ -144,6 +199,7 @@ impl Sc6531eBus {
                 ));
             }
             self.sram[off..end].copy_from_slice(data);
+            self.invalidate_code();
             Ok(())
         } else {
             Err(format!("unsupported load address 0x{addr:08X}"))
@@ -189,9 +245,14 @@ impl Sc6531eBus {
 
     /// Flush timer cycles accumulated by [`Self::tick_deferred`].
     #[inline]
+    pub fn debug_epoch(&self) -> u32 { self.code_epoch }
+    pub fn reset_dbg(&mut self) { self.dbg_mmio_r=0; self.dbg_mmio_w=0; self.dbg_lcdc_copies=0; self.dbg_window_w=0; self.dbg_window_r=0; self.dbg_timer_flushes=0; self.dbg_sdio=0; self.dbg_zip=0; }
+
+    #[inline]
     pub fn flush_pending_ticks(&mut self) -> u32 {
         let cycles = std::mem::take(&mut self.pending_cycles);
         if cycles != 0 {
+            self.dbg_timer_flushes += 1;
             self.timer.tick(cycles);
             self.sync_timer_irqs();
         }
@@ -275,6 +336,7 @@ impl Sc6531eBus {
     }
 
     fn mmio_read32(&mut self, addr: u32) -> u32 {
+        self.dbg_mmio_r += 1;
         // Timer/SYST state must be exact for firmware that polls MMIO clocks.
         self.flush_pending_ticks();
         match addr {
@@ -293,7 +355,7 @@ impl Sc6531eBus {
             0x3010_0000..=0x3010_FFFF => self
                 .dsp
                 .read_shm2_32((addr - crate::periph::dsp::DSP_SHM2_BASE) as usize),
-            0x6000_0000..=0x60FF_FFFF => self.display.window_read16(addr) as u32,
+            0x6000_0000..=0x60FF_FFFF => { self.dbg_window_r += 1; self.display.window_read16(addr) as u32 },
             0x6900_0000..=0x6900_0FFF => self.display.spi1_read32(addr - mem_map::SPI1_BASE),
             0x8000_0000..=0x8000_0FFF => self.intc0.read32(addr - mem_map::INTC0_BASE),
             0x8000_1000..=0x8000_1FFF => self.intc1.read32(addr - mem_map::INTC1_BASE),
@@ -334,6 +396,7 @@ impl Sc6531eBus {
     }
 
     fn mmio_write32(&mut self, addr: u32, val: u32) {
+        self.dbg_mmio_w += 1;
         self.flush_pending_ticks();
         match addr {
             0x2000_0000..=0x2000_0FFF => self.smc.write32(addr - mem_map::SMC_BASE, val),
@@ -365,6 +428,7 @@ impl Sc6531eBus {
             0x20A0_0000..=0x20A0_0FFF => {
                 self.sfc
                     .write32_with_nor(addr - mem_map::SFC_BASE, val, &mut self.nor);
+                self.invalidate_code();
             }
             0x20D0_0000..=0x20D0_FFFF => {
                 if let Some(refresh) = self.display.lcdc.write32(addr - mem_map::LCDC_BASE, val) {
@@ -385,7 +449,7 @@ impl Sc6531eBus {
             0x3010_0000..=0x3010_FFFF => self
                 .dsp
                 .write_shm2_32((addr - crate::periph::dsp::DSP_SHM2_BASE) as usize, val),
-            0x6000_0000..=0x60FF_FFFF => self.display.window_write16(addr, val as u16),
+            0x6000_0000..=0x60FF_FFFF => { self.dbg_window_w += 1; self.display.window_write16(addr, val as u16) },
             0x6900_0000..=0x6900_0FFF => self.display.spi1_write32(addr - mem_map::SPI1_BASE, val),
             0x8000_0000..=0x8000_0FFF => self.intc0.write32(addr - mem_map::INTC0_BASE, val),
             0x8000_1000..=0x8000_1FFF => self.intc1.write32(addr - mem_map::INTC1_BASE, val),
@@ -495,6 +559,7 @@ impl Sc6531eBus {
     }
 
     fn handle_zip_action(&mut self, action: ZipAction) {
+        self.dbg_zip += 1;
         let src = self.read_ram_span(action.src_addr, action.src_len);
         let (out, ok) = if action.windowed {
             let full = sprd_lzma_decompress(&src, action.buf_len);
@@ -518,6 +583,7 @@ impl Sc6531eBus {
     }
 
     fn handle_sdio_action(&mut self, action: SdioAction) {
+        if !matches!(action, SdioAction::None) { self.dbg_sdio += 1; }
         match action {
             SdioAction::None => {}
             SdioAction::Read {
@@ -572,6 +638,7 @@ impl Sc6531eBus {
     /// - bit 0 = 0 and `CAP_BASE<<2` = SPI1 TXD / LCM window → stream to the panel.
     /// - otherwise → discard; the panel keeps its previous content.
     fn copy_lcdc_framebuffer(&mut self, r: LcdcRefresh) {
+        self.dbg_lcdc_copies += 1;
         let (fb_w, fb_h) = self
             .display
             .gc9106
@@ -813,35 +880,59 @@ impl Sc6531eBus {
 
     #[inline(always)]
     fn write_ram8(&mut self, addr: u32, val: u8) -> bool {
-        match addr & 0xFFC0_0000 {
-            // NOR flash is read-only.
-            0x0000_0000 | 0x1000_0000 => true,
-            0x0400_0000 | 0x1400_0000 => {
-                let off = (addr & 0x003F_FFFF) as usize;
-                if !self.smc.in_id_mode()
-                    && let Some(slot) = self.psram.get_mut(off)
-                {
-                    *slot = val;
-                }
-                true
+        if (addr & 0xEFC0_0000) == 0x0400_0000 {
+            let off = (addr & 0x003F_FFFF) as usize;
+            if !self.smc.in_id_mode()
+                && let Some(slot) = self.psram.get_mut(off)
+            {
+                *slot = val;
+                self.note_psram_code_write(off);
             }
-            _ if (addr & 0xFFFE_0000) == 0x4000_0000 => {
-                let off = (addr & 0x0001_FFFF) as usize;
-                if let Some(slot) = self.sram.get_mut(off) {
-                    *slot = val;
-                }
-                true
+            true
+        } else if (addr & 0xEFC0_0000) == 0 {
+            true // NOR flash is read-only.
+        } else if (addr & 0xFFFE_0000) == 0x4000_0000 {
+            let off = (addr & 0x0001_FFFF) as usize;
+            if let Some(slot) = self.sram.get_mut(off) {
+                *slot = val;
+                self.note_sram_code_write(off);
             }
-            _ => false,
+            true
+        } else {
+            false
         }
     }
 }
 
 impl Bus for Sc6531eBus {
-    #[inline]
+    #[inline(always)]
     fn read8(&mut self, addr: u32) -> u8 {
-        if let Some(b) = self.read_ram8(addr) {
-            return b;
+        if (addr & 0xEFC0_0000) == 0x0400_0000 {
+            let off = (addr & 0x003F_FFFF) as usize;
+            if !self.smc.in_id_mode() {
+                if let Some(&b) = self.psram.get(off) {
+                    return b;
+                }
+            } else {
+                return match off {
+                    1 => crate::periph::smc::PSRAM_ID_BYTE1,
+                    2 => crate::periph::smc::PSRAM_ID_BYTE2,
+                    _ => 0,
+                };
+            }
+            if let Some(&b) = self.psram.get(off) {
+                return b;
+            }
+        } else if (addr & 0xEFC0_0000) == 0 {
+            let off = (addr & 0x003F_FFFF) as usize;
+            if let Some(&b) = self.nor.get(off) {
+                return b;
+            }
+        } else if (addr & 0xFFFE_0000) == 0x4000_0000 {
+            let off = (addr & 0x0001_FFFF) as usize;
+            if let Some(&b) = self.sram.get(off) {
+                return b;
+            }
         }
         if (0x3010_0000..=0x3010_FFFF).contains(&addr) {
             self.flush_pending_ticks();
@@ -853,14 +944,34 @@ impl Bus for Sc6531eBus {
         (word >> ((addr & 3) * 8)) as u8
     }
 
-    #[inline]
+    #[inline(always)]
     fn read16(&mut self, addr: u32) -> u16 {
-        let ram_region = addr & 0xFFC0_0000;
-        if matches!(
-            ram_region,
-            0x0000_0000 | 0x1000_0000 | 0x0400_0000 | 0x1400_0000
-        ) || (addr & 0xFFFE_0000) == 0x4000_0000
-        {
+        if (addr & 0xEFC0_0000) == 0x0400_0000 {
+            let off = (addr & 0x003F_FFFF) as usize;
+            if (addr & 0xEFC0_0000) == 0x0400_0000 {
+                let off = (addr & 0x003F_FFFF) as usize;
+                if !self.smc.in_id_mode()
+                    && let Some(b) = self.psram.get(off..off + 2)
+                    {
+                        return u16::from_le_bytes([b[0], b[1]]);
+                    }
+                    return self.read_ram16(addr);
+            }
+            if let Some(b) = self.psram.get(off..off + 2) {
+                return u16::from_le_bytes([b[0], b[1]]);
+            }
+            return self.read_ram16(addr);
+        } else if (addr & 0xEFC0_0000) == 0 {
+            let off = (addr & 0x003F_FFFF) as usize;
+            if let Some(b) = self.nor.get(off..off + 2) {
+                return u16::from_le_bytes([b[0], b[1]]);
+            }
+            return self.read_ram16(addr);
+        } else if (addr & 0xFFFE_0000) == 0x4000_0000 {
+            let off = (addr & 0x0001_FFFF) as usize;
+            if let Some(b) = self.sram.get(off..off + 2) {
+                return u16::from_le_bytes([b[0], b[1]]);
+            }
             return self.read_ram16(addr);
         }
         if (0x3000_0000..=0x3000_FFFF).contains(&addr) {
@@ -885,27 +996,36 @@ impl Bus for Sc6531eBus {
         (word >> ((addr & 2) * 8)) as u16
     }
 
-    #[inline]
+    #[inline(always)]
     fn read32(&mut self, addr: u32) -> u32 {
-        let region = addr & 0xFFC0_0000;
-        if matches!(
-            region,
-            0x0000_0000 | 0x1000_0000 | 0x0400_0000 | 0x1400_0000
-        ) {
+        if (addr & 0xEFC0_0000) == 0x0400_0000 {
             let off = (addr & 0x003F_FFFF) as usize;
-            if off + 4 <= mem_map::NOR_SIZE {
-                return self.read_ram32(addr);
+            if off + 4 <= self.psram.len() {
+                if self.smc.in_id_mode() {
+                    return self.read_ram32(addr);
+                }
+                let b = &self.psram[off..off + 4];
+                return u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+        } else if (addr & 0xEFC0_0000) == 0 {
+            let off = (addr & 0x003F_FFFF) as usize;
+            if off + 4 <= mem_map::NOR_SIZE
+                && let Some(b) = self.nor.get(off..off + 4)
+            {
+                return u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             }
         } else if (addr & 0xFFFE_0000) == 0x4000_0000 {
             let off = (addr & 0x0001_FFFF) as usize;
-            if off + 4 <= mem_map::SRAM_SIZE {
-                return self.read_ram32(addr);
+            if off + 4 <= mem_map::SRAM_SIZE
+                && let Some(b) = self.sram.get(off..off + 4)
+            {
+                return u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             }
         }
         self.mmio_read32(addr)
     }
 
-    #[inline]
+    #[inline(always)]
     fn write8(&mut self, addr: u32, val: u8) {
         if self.write_ram8(addr, val) {
             return;
@@ -927,24 +1047,33 @@ impl Bus for Sc6531eBus {
         self.mmio_write32(addr & !3, next);
     }
 
-    #[inline]
+    #[inline(always)]
     fn write16(&mut self, addr: u32, val: u16) {
-        let region = addr & 0xFFC0_0000;
-        if matches!(
-            region,
-            0x0000_0000 | 0x1000_0000 | 0x0400_0000 | 0x1400_0000
-        ) || (addr & 0xFFFE_0000) == 0x4000_0000
-        {
-            let [lo, hi] = val.to_le_bytes();
-            if self.write_ram8(addr, lo) {
-                self.write_ram8(addr.wrapping_add(1), hi);
+        if (addr & 0xEFC0_0000) == 0x0400_0000 {
+            let off = (addr & 0x003F_FFFF) as usize;
+            if (addr & 0xEFC0_0000) == 0x0400_0000 {
+                let off = (addr & 0x003F_FFFF) as usize;
+                if !self.smc.in_id_mode()
+                    && let Some(slot) = self.psram.get_mut(off..off + 2)
+                    {
+                        slot.copy_from_slice(&val.to_le_bytes());
+                        self.note_psram_code_write(off);
+                    }
+                    return;
+            }
+            if let Some(slot) = self.psram.get_mut(off..off + 2) {
+                slot.copy_from_slice(&val.to_le_bytes());
+                self.note_psram_code_write(off);
             }
             return;
-        }
-        if (0x3000_0000..=0x3000_FFFF).contains(&addr) {
-            self.flush_pending_ticks();
-            self.dsp.write16((addr - mem_map::DSP_SHM_BASE) as usize, val);
-            self.intc0.set_irq(DSP_IRQ_LINE, self.dsp.irq_asserted());
+        } else if (addr & 0xEFC0_0000) == 0 {
+            return; // NOR flash is read-only.
+        } else if (addr & 0xFFFE_0000) == 0x4000_0000 {
+            let off = (addr & 0x0001_FFFF) as usize;
+            if let Some(slot) = self.sram.get_mut(off..off + 2) {
+                slot.copy_from_slice(&val.to_le_bytes());
+                self.note_sram_code_write(off);
+            }
             return;
         }
         if (0x3010_0000..=0x3010_FFFF).contains(&addr) {
@@ -970,26 +1099,24 @@ impl Bus for Sc6531eBus {
         self.mmio_write32(addr & !3, next);
     }
 
-    #[inline]
+    #[inline(always)]
     fn write32(&mut self, addr: u32, val: u32) {
-        match addr & 0xFFC0_0000 {
-            // NOR flash is read-only.
-            0x0000_0000 | 0x1000_0000 => return,
-            0x0400_0000 | 0x1400_0000 => {
-                let off = (addr & 0x003F_FFFF) as usize;
-                if let Some(slot) = self.psram.get_mut(off..off + 4) {
-                    slot.copy_from_slice(&val.to_le_bytes());
-                    return;
-                }
+        if (addr & 0xEFC0_0000) == 0x0400_0000 {
+            let off = (addr & 0x003F_FFFF) as usize;
+            if let Some(slot) = self.psram.get_mut(off..off + 4) {
+                slot.copy_from_slice(&val.to_le_bytes());
+                self.note_psram_code_write(off);
+                return;
             }
-            _ if (addr & 0xFFFE_0000) == 0x4000_0000 => {
-                let off = (addr & 0x0001_FFFF) as usize;
-                if let Some(slot) = self.sram.get_mut(off..off + 4) {
-                    slot.copy_from_slice(&val.to_le_bytes());
-                    return;
-                }
+        } else if (addr & 0xEFC0_0000) == 0 {
+            return; // NOR flash is read-only.
+        } else if (addr & 0xFFFE_0000) == 0x4000_0000 {
+            let off = (addr & 0x0001_FFFF) as usize;
+            if let Some(slot) = self.sram.get_mut(off..off + 4) {
+                slot.copy_from_slice(&val.to_le_bytes());
+                self.note_sram_code_write(off);
+                return;
             }
-            _ => {}
         }
         self.mmio_write32(addr, val);
     }
@@ -1002,6 +1129,84 @@ impl Bus for Sc6531eBus {
     #[inline]
     fn fiq_pending(&self) -> bool {
         self.intc0.fiq_pending() || self.intc1.fiq_pending()
+    }
+
+    #[inline]
+    fn code_cache_supported(&self) -> bool {
+        !self.disable_code_cache
+    }
+
+    #[inline]
+    fn code_epoch(&self) -> u32 {
+        self.code_epoch
+    }
+
+    #[inline]
+    fn mark_code_page(&mut self, addr: u32) {
+        if (addr & 0xEFC0_0000) == 0x0400_0000 {
+            let page = ((addr & 0x003F_FFFF) >> 12) as usize;
+            self.psram_code_pages[page] = true;
+        } else if (addr & 0xFFFE_0000) == 0x4000_0000 {
+            let page = ((addr & 0x0001_FFFF) >> 12) as usize;
+            self.sram_code_pages |= 1u64 << (page & 63);
+        }
+        // NOR writes are rare (SFC page program) and invalidate globally.
+    }
+
+    #[inline]
+    fn fetch16(&mut self, addr: u32) -> u16 {
+        match addr & 0xFFC0_0000 {
+            0x0000_0000 | 0x1000_0000 => {
+                let off = (addr & 0x003F_FFFF) as usize;
+                if let Some(b) = self.nor.get(off..off + 2) {
+                    return u16::from_le_bytes([b[0], b[1]]);
+                }
+            }
+            0x0400_0000 | 0x1400_0000 => {
+                let off = (addr & 0x003F_FFFF) as usize;
+                if !self.smc.in_id_mode()
+                    && let Some(b) = self.psram.get(off..off + 2)
+                {
+                    return u16::from_le_bytes([b[0], b[1]]);
+                }
+            }
+            _ if (addr & 0xFFFE_0000) == 0x4000_0000 => {
+                let off = (addr & 0x0001_FFFF) as usize;
+                if let Some(b) = self.sram.get(off..off + 2) {
+                    return u16::from_le_bytes([b[0], b[1]]);
+                }
+            }
+            _ => {}
+        }
+        self.read16(addr)
+    }
+
+    #[inline]
+    fn fetch32(&mut self, addr: u32) -> u32 {
+        match addr & 0xFFC0_0000 {
+            0x0000_0000 | 0x1000_0000 => {
+                let off = (addr & 0x003F_FFFF) as usize;
+                if let Some(b) = self.nor.get(off..off + 4) {
+                    return u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+            0x0400_0000 | 0x1400_0000 => {
+                let off = (addr & 0x003F_FFFF) as usize;
+                if !self.smc.in_id_mode()
+                    && let Some(b) = self.psram.get(off..off + 4)
+                {
+                    return u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+            _ if (addr & 0xFFFE_0000) == 0x4000_0000 => {
+                let off = (addr & 0x0001_FFFF) as usize;
+                if let Some(b) = self.sram.get(off..off + 4) {
+                    return u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+            _ => {}
+        }
+        self.read32(addr)
     }
 }
 

@@ -248,28 +248,34 @@ impl Cpsr {
     }
 
     /// Update `N` and `Z` from a 32-bit result.
-    #[inline]
+    #[inline(always)]
     pub fn set_nz(&mut self, result: u32) {
-        self.set_n((result & 0x8000_0000) != 0);
-        self.set_z(result == 0);
+        let n = (result >> 31) << 31;
+        let z = ((result == 0) as u32) << 30;
+        self.0 = (self.0 & !(Self::N_BIT | Self::Z_BIT)) | n | z;
     }
 
     /// Update `N`, `Z`, and `C` (leaving `V` untouched).
-    #[inline]
+    #[inline(always)]
     pub fn set_nzc(&mut self, result: u32, carry: bool) {
-        self.set_nz(result);
-        self.set_c(carry);
+        let n = (result >> 31) << 31;
+        let z = ((result == 0) as u32) << 30;
+        let c = (carry as u32) << 29;
+        self.0 = (self.0 & !(Self::N_BIT | Self::Z_BIT | Self::C_BIT)) | n | z | c;
     }
 
     /// Update `N`, `Z`, `C`, and `V`.
-    #[inline]
+    #[inline(always)]
     pub fn set_nzcv(&mut self, result: u32, carry: bool, overflow: bool) {
-        self.set_nzc(result, carry);
-        self.set_v(overflow);
+        let n = (result >> 31) << 31;
+        let z = ((result == 0) as u32) << 30;
+        let c = (carry as u32) << 29;
+        let v = (overflow as u32) << 28;
+        self.0 = (self.0 & !Self::NZCV_MASK) | n | z | c | v;
     }
 
     /// Evaluate an ARM condition code against `N`, `Z`, `C`, `V`.
-    #[inline]
+    #[inline(always)]
     pub const fn cond_passed(self, cond: Condition) -> bool {
         match cond {
             Condition::Eq => self.z(),
