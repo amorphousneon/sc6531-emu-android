@@ -157,7 +157,7 @@ impl Sc6531eBus {
 
     #[inline]
     fn ba_dsp_shm_offset(&self, addr: u32) -> Option<usize> {
-        if (self.chip == ChipVariant::Sc6531ba || self.adi.chip == ChipVariant::Sc6531ba)
+        if self.chip == ChipVariant::Sc6531ba
             && (mem_map::DSP_SHM_BA_BASE
                 ..mem_map::DSP_SHM_BA_BASE + crate::periph::dsp::DSP_SHM_SIZE as u32)
                 .contains(&addr)
@@ -713,7 +713,7 @@ impl Sc6531eBus {
         self.display.gc9106.set_dims(fb_w, fb_h);
 
         // Compose into a scratch RGB565 picture of the full display size, starting
-        // from bg_color, then IMG0, then the OSD1 overlay (hardware layer order).
+        // from bg_color, then IMG0, then OSD1..OSD3 (hardware layer order).
         let total = fb_w * fb_h;
         let mut pic = vec![r.bg_color; total];
 
@@ -733,7 +733,7 @@ impl Sc6531eBus {
                 }
             }
         }
-        if let Some(osd) = r.osd1 {
+        for osd in r.osd.into_iter().flatten() {
             for y in 0..osd.height {
                 let dy = osd.dst_y + y;
                 if dy >= fb_h {

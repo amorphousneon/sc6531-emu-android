@@ -1502,6 +1502,101 @@ fn lcdc_img0_plus_osd1_capture_to_memory_and_panel_stream() {
 }
 
 #[test]
+fn lcdc_osd2_and_osd3_compose_and_flush_to_panel() {
+    let mut bus = Sc6531eBus::new();
+    let img0 = 0x040D_E600u32;
+    let osd1 = 0x0420_5400u32;
+    let osd2 = 0x0428_5300u32;
+    let osd3 = 0x0428_7900u32;
+    let comp = 0x040D_4500u32;
+
+    // IMG0 (RGB565 128x160): solid dark blue (0x0010).
+    for i in 0..(128 * 160) {
+        bus.write16(img0 + (i as u32) * 2, 0x0010);
+    }
+    // OSD1 (ARGB8888 128x160): opaque red at (4,4), rest transparent.
+    for i in 0..(128 * 160) {
+        bus.write32(osd1 + (i as u32) * 4, 0x0000_0000);
+    }
+    bus.write32(osd1 + ((4 * 128 + 4) * 4), 0xFFFF_0000);
+
+    // OSD2 (ARGB8888 128x18): opaque green at (4,4) (covers OSD1) and (8,4), rest transparent.
+    for i in 0..(128 * 18) {
+        bus.write32(osd2 + (i as u32) * 4, 0x0000_0000);
+    }
+    bus.write32(osd2 + ((4 * 128 + 4) * 4), 0xFF00_FF00);
+    bus.write32(osd2 + ((4 * 128 + 8) * 4), 0xFF00_FF00);
+
+    // OSD3 (ARGB8888 128x18): opaque white at (8,4) (covers OSD2), +0xC8 intentionally unwritten.
+    for i in 0..(128 * 18) {
+        bus.write32(osd3 + (i as u32) * 4, 0x0000_0000);
+    }
+    bus.write32(osd3 + ((4 * 128 + 8) * 4), 0xFFFF_FFFF);
+
+    // Combined IMG0 + OSD1 + OSD2 + OSD3 composition (matches SC6531BA refresh #6).
+    bus.write32(0x20D0_0004, (160 << 16) | 128);
+    bus.write32(0x20D0_0020, 0x0000_4251);
+    bus.write32(0x20D0_0024, img0 >> 2);
+    bus.write32(0x20D0_002C, (160 << 16) | 128);
+    bus.write32(0x20D0_0030, 128);
+
+    bus.write32(0x20D0_0050, 0x0000_0031);
+    bus.write32(0x20D0_0054, osd1 >> 2);
+    bus.write32(0x20D0_005C, (160 << 16) | 128);
+    bus.write32(0x20D0_0060, 128);
+    bus.write32(0x20D0_0064, 0);
+    bus.write32(0x20D0_0068, 0xFF);
+
+    bus.write32(0x20D0_0080, 0x0000_0031);
+    bus.write32(0x20D0_0084, osd2 >> 2);
+    bus.write32(0x20D0_008C, (18 << 16) | 128);
+    bus.write32(0x20D0_0090, 128);
+    bus.write32(0x20D0_0094, 0);
+    bus.write32(0x20D0_0098, 0xFF);
+
+    bus.write32(0x20D0_00B0, 0x0000_0031);
+    bus.write32(0x20D0_00B4, osd3 >> 2);
+    bus.write32(0x20D0_00BC, (18 << 16) | 128);
+    bus.write32(0x20D0_00C0, 128);
+    bus.write32(0x20D0_00C4, 0);
+    // Note: 0x20D0_00C8 is left unwritten to assert default alpha 0xFF.
+
+    bus.write32(0x20D0_00E0, 0x0000_0055);
+    bus.write32(0x20D0_00E4, comp >> 2);
+    bus.write32(0x20D0_00E8, 0);
+    bus.write32(0x20D0_00EC, (160 << 16) | 128);
+    bus.write32(0x20D0_00F0, 128);
+    bus.write32(0x20D0_0000, 1 << 3);
+
+    assert_eq!(bus.read16(comp), 0x0010, "IMG0 base preserved");
+    assert_eq!(bus.read16(comp + (4 * 128 + 4) * 2), 0x07E0, "OSD2 beats OSD1");
+    assert_eq!(
+        bus.read16(comp + (4 * 128 + 8) * 2),
+        0xFFFF,
+        "OSD3 beats OSD2 with default alpha 0xFF"
+    );
+
+    // OSD2-only RGB565 flush to LCM window (matches SC6531BA refreshes #3/#5/#11/#13).
+    bus.write32(0x20D0_0020, 0x0000_4250);
+    bus.write32(0x20D0_0050, 0x0000_0030);
+    bus.write32(0x20D0_00B0, 0x0000_0030);
+    bus.write32(0x20D0_0080, 0x0000_0255);
+    bus.write32(0x20D0_0084, comp >> 2);
+    bus.write32(0x20D0_008C, (160 << 16) | 128);
+    bus.write32(0x20D0_0090, 128);
+    bus.write32(0x20D0_0094, 0);
+    bus.write32(0x20D0_0098, 0xFF);
+    bus.write32(0x20D0_00E0, 0x0000_00B4);
+    bus.write32(0x20D0_00E4, 0x6002_0000 >> 2);
+    bus.write32(0x20D0_0000, 1 << 3);
+
+    assert_eq!(bus.display.gc9106.framebuffer[0], 0x0010);
+    assert_eq!(bus.display.gc9106.framebuffer[4 * 128 + 4], 0x07E0);
+    assert_eq!(bus.display.gc9106.framebuffer[4 * 128 + 8], 0xFFFF);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
 fn keypad_irq_asserts_intc0_bit12_and_clears() {
     let mut bus = Sc6531eBus::new();
     // Enable keypad press+release interrupts (bits 0 and 4).
@@ -1629,6 +1724,13 @@ fn picture_band_progress_sel_done_and_decode_ok() {
     bus.write32(0x2021_0404, 0x8000_0000);
     assert_eq!(bus.read32(0x2021_1808), 0);
     assert_eq!(bus.read32(0x2021_1810) & 4, 0);
+
+    // BAND_MCUS smaller than a full row (< cols) still advances and raises INT_BAND.
+    bus.write32(0x2020_0028, 1 << 9); // clear INT_BAND
+    bus.write32(0x2021_180C, 1); // cols = 2, asked = 1
+    bus.write32(0x2021_1818, 1);
+    assert_eq!(bus.read32(0x2021_1808), 1);
+    assert_ne!(bus.read32(0x2020_0020) & (1 << 9), 0);
     assert_eq!(bus.unhandled_count(), 0);
 }
 

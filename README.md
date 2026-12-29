@@ -307,3 +307,18 @@ See **[DEVLOG.md](DEVLOG.md)** for the chronological hardware bring-up and root-
   - [`ilyakurdyukov/fpdoom`](https://github.com/ilyakurdyukov/fpdoom) & `spreadtrum_flash` — bare-metal SC6531E bring-up, timer/SPI/LCDC behavior, and test payloads.
   - [`rohit746/nokia105-emu`](https://github.com/rohit746/nokia105-emu) — SC6531E PMIC, ADI, SFC, DSP, EIC, and cold-boot register documentation (used as a read-only reference).
 - **License:** [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0).
+
+## Model Credits
+
+Built with a team of models steered by the lead dev:
+- **Nemotron 3.5 Super VL-120B**
+- **DeepSeek V4.1 Flash 1214**
+- **GLM-5.3-Flash**
+- **GLM-5.3**
+- **Gemini Helium**
+- **Gemini 4 Hydrogen**
+- **Gemini Neon**
+
+Harnesses used:
+- **Opencode 2.4.4**
+- **Antigravity 2.38.0**

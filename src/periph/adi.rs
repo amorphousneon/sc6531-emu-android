@@ -228,8 +228,8 @@ impl Adi {
     #[inline]
     fn adc_base(&self) -> usize {
         match self.chip {
-            ChipVariant::Sc6531e => ANA_ADC_CTRL,
-            ChipVariant::Sc6531ba => 0x680,
+            ChipVariant::Sc6531e => ANA_ADC_BASE_E,
+            ChipVariant::Sc6531ba => ANA_ADC_BASE_BA,
         }
     }
 
@@ -511,7 +511,7 @@ mod tests {
         assert_eq!(adi.read32(0x04), 1 << 21);
         assert_eq!(adi.read32(0x20), 0);
 
-        adi.chip = ChipVariant::Sc6531ba;
+        adi.set_chip(ChipVariant::Sc6531ba);
         assert_eq!(adi.read32(0x04), 1 << 21);
         assert_eq!(adi.read32(0x20), 1 << 8);
     }
@@ -519,7 +519,7 @@ mod tests {
     #[test]
     fn sc6531ba_control_registers_shift_by_0x10() {
         let mut adi = Adi::new();
-        adi.chip = ChipVariant::Sc6531ba;
+        adi.set_chip(ChipVariant::Sc6531ba);
 
         // Write analog offset 0x400 (SC1161 chip ID) through 0x18, read via 0x1C.
         adi.write32(0x18, 0x400);

@@ -1,6 +1,6 @@
 # Engineering Devlog — `sc6531e-emu`
 
-A chronological technical log of bring-up milestones, root-cause investigations, and hard-won bugs solved across **Stage 1** (`fpdoom` / `fpj2me`) and **Stage 2** (stock MOCOR / ThreadX RTOS cold-boot on the itel it2163).
+A chronological technical log of bring-up milestones, root-cause investigations, and hard-won bugs solved across **Stage 1** (`fpdoom` / `fpj2me`), **Stage 2** (stock SC6531E MOCOR / ThreadX RTOS cold-boot on the itel it2163), and **SC6531BA/DA** bring-up (`feat/sc6531da`).
 
 ---
 
@@ -393,3 +393,109 @@ Disassembling `0x0827_32A0..0x0827_3354`, `0x0807_522E`/`0x0807_5254`, and the S
   - `MEASURE_START=56000000 → 70000000` (`13,999,999` steps, `3` refreshes): **71.51–72.54 MIPS** (median **71.87**, **64.33–65.26 ms/frame**).
   - Full `DONE` (`70,000,003` steps): **52.44–56.17 MIPS** (`1.246–1.335s`).
 - **Verification:** `cargo test --offline` (`103/103`), `cargo build --offline --release` (0 warnings), `git diff --check` clean.
+---
+
+## SC6531BA/DA Bring-Up (`feat/sc6531da`)
+
+### 37. Chip Variant Plumbing, CLI/UI Selector & `[profile.fast]` (`3310bf3`)
+- **Branch & scope:** Branched `feat/sc6531da` from `1ac7482` (`v0.12`, same code as `main` prior to docs commit `f126f28`) to boot the SC6531BA/DA itel i2163 (`iPro`) firmware (`/tmp/ipro_with_nv.bin`) without regressing Stage 1 or SC6531E Stage 2 defaults. Committed as `3310bf3` (`15 files changed, 933 insertions(+), 68 deletions(-)`, adding `src/periph/picture.rs`).
+- **Files touched (`15` total):** `Cargo.toml`, `src/bus/mod.rs`, `src/bus/sc6531e.rs`, `src/config/mod.rs`, `src/config/profiles.rs`, `src/cpu/arm.rs`, `src/cpu/mod.rs`, `src/main.rs`, `src/periph/adi.rs`, `src/periph/aon_apb.rs`, `src/periph/mod.rs`, `src/periph/picture.rs` (new), `src/ui/mod.rs`, `src/ui/worker.rs`, and `tests/sc6531e_bus.rs`.
+- **Chip selection plumbing:**
+  - Added `ChipVariant::{Sc6531e, Sc6531ba}` in `src/config/profiles.rs` and `src/config/mod.rs` with `#[serde(default)]` so legacy `profiles.toml` entries default to `Sc6531e`.
+  - Added a `Chip:` radio selector in `src/ui/mod.rs` and wired `bus.set_chip(profile.chip)` in `src/ui/worker.rs`.
+  - Added CLI flag `--chip e|ba|da` in `src/main.rs`, calling `bus.set_chip(...)`.
+  - Added `pub chip: ChipVariant` (default `Sc6531e`) and `set_chip()` on `Sc6531eBus` (`src/bus/sc6531e.rs`) to keep bus and `Adi` chip state synchronized.
+- **Fast iteration profile (`Cargo.toml`):** Added `[profile.fast]` (`inherits = "release"`, `lto = false`, `codegen-units = 16`), cutting optimized rebuild time on the dual-core i3-7020U from `1m 22s` (`--release`) to `28.28 s`.
+- **Tests:** Added `legacy_profile_without_chip_defaults_to_sc6531e` (`src/config/profiles.rs`) and BA assertions in `worker::tests` (`src/ui/worker.rs`).
+
+### 38. SC6531BA Memory Map, `0x1000_0000` DSP SHM Window & Minimal VFP9-S
+- **BA DSP shared-memory routing (`src/bus/mod.rs`, `src/bus/sc6531e.rs`):**
+  - Added `mem_map::DSP_SHM_BA_BASE = 0x1000_0000` (`64 KiB`).
+  - Added `ba_dsp_shm_offset()` gated to `ChipVariant::Sc6531ba`, routing `0x1000_0000..=0x1000_FFFF` to `self.dsp` across `read8`, `read16`, `read32`, `write8`, `write16`, `write32`, `fetch16`, and `fetch32` **before** NOR-alias handling.
+  - Writes update `INTC0` `DSP_IRQ_LINE` identically to the existing `0x3000_0000` path.
+  - SC6531E `0x1000_0000` NOR-alias and `0x3000_0000` DSP routes remain unchanged.
+- **Other bus adjustments (`src/bus/sc6531e.rs`):**
+  - Expanded `BUS_MON` window from `0x2040_0000..=0x2040_0FFF` to `0x2040_0000..=0x2040_3FFF`.
+  - Returned `0x6531_0001` at `0x2050_03FC` for `Sc6531ba`.
+  - Changed NOR flash initialization from `0x00` to `0xFF` to match erased SPI NOR flash semantics.
+- **Minimal VFP9-S stub (`src/cpu/arm.rs`, `src/cpu/mod.rs`):**
+  - Added `vfp_fpexc`, `vfp_fpscr`, and `vfp_d: [u64; 16]` for ThreadX lazy context switching.
+  - Implemented `CP10` `VMRS`/`VMSR` (`FPSID = 0x4101_1090`) and `CP11` `VLDR`/`VSTR`/`VLDM`/`VSTM` (group `0b110`).
+  - Left the Thumb decoded block cache (`src/cpu/cache.rs`) untouched; ARM falls through to `arm::execute`.
+- **Tests:** Added `sc6531ba_dsp_shm_window_at_0x1000_0000` in `tests/sc6531e_bus.rs`, covering 16-bit boot-ack, `ACK_ALL`, 8/32-bit access, IRQ `21`, and SC6531E isolation.
+
+### 39. SC6531BA PMIC / ADI Remaps, RTC IRQ 36 & Active-Low `PBINT` (`src/periph/adi.rs`)
+- **Shifted ADI/PMIC register map:**
+  - Shifted control registers `0x18`/`0x1C → 0x08`/`0x0C` and added BA FIFO status at `0x20` (`1 << 8`).
+  - `WDG` → `0x1480` (lock `0x14A0`), clearing overlapping SC6531E LDO defaults in `0x480..=0x4B0`.
+  - `RTC` → `0x1600` (`0x1630..=0x1638` INT regs, `0x1654` spare).
+  - `ADC` → `0x1680` (parameterized via `adc_base()`).
+  - `EIC_A` → `0x1900` (IRQ `69` / `0x45`, `dmsk`/`ie` `0x003C`).
+  - `ANA_INT_STS` → `0x8200_15A0` and `ANA_INT_EN` → `0x8200_15A8` (IRQ `36` / `INTC1` bit 4).
+  - Gated off `ANA_PWR_PROTECT` (`0x588`) for `Sc6531ba` so bank-2 FIQ RMWs do not collide.
+  - Adjusted analog die-ID halfword order at `0x1000`/`0x1004` to produce `0x1161_A000` under `(read16(0x1000) << 16) | read16(0x1004)`.
+- **Active-low `PBINT` root cause (`0x44A4 → 0x77CE` instant power-off):**
+  - Setting `eic_inputs = 1 << 3` (`0x0008`) on cold boot made `0x449E: bl 0x22460` return non-zero, falling through to `0x44A6: bl 0x204E6 → 0x2F2C0` (charger fallback probing bit 2 / `0x0004` in `DMSK`), which saw `0` and jumped straight to `0x451C: bl 0x77CE` (power-off).
+  - Inverted `PBINT` polarity for `Sc6531ba` in `set_power_key(pressed)` (`0` = pressed, `1` = released; charger bit 2 remains active-high) and initialized cold-boot `eic_inputs = 0`.
+- **Hardware trace verification (`500M`-step run, prior to picture model):**
+  - Cleared `0x44A4` into Mocor (`zip_decodes = 740`, `window_w = 30`, `lcdc_copies = 1`, `layer_enabled = true`, `128×160` at `0x040D_4500`, `buf_040d4500_nz = 0`).
+  - Confirmed `ANA_INT_STS = 0x15A0` (`0x0004` = RTC) and `ANA_INT_EN = 0x15A8` (`0x0004 → 0x0024`) with RTC IRQ `36`: `0x160C = 0x20D1`, `0x1630 = 0xFF02`, `0x1634 = 0x0800 → 0x0F00`, W1C via `0x1638`, and `EIC_A` setup (`0x1904 = 0x0008`, `0x1914`/`0x1918 = 0x20 → 0x30 → 0x34`, debounce regs `0x1948 = 0x12C`, `0x194C = 0x32`, `0x1950 = 0x64`, `0x1954 = 0xC8`).
+  - That run later entered `0x12D6` after `DISPOFF` (`0x28`), `SLPIN` (`0x10`), LCDC disable (`0x000 = 2`), and PMIC watchdog arm (`0x1484 = 0`, `0x1480 = 0x50`).
+- **Tests:** Added `2` SC6531BA tests in `src/periph/adi.rs`.
+
+### 40. `AON_APB` Power-Domain Handshake (`0x274 → 0x278`) & Watchdog Assert Forensics
+- **First fatal early-boot assert fixed (`src/periph/aon_apb.rs`):**
+  - Added BA power-domain handshake `0x274` bit 16 → `0x278[11:8] = 0xF` (ON) / `0` (OFF), preserving SC6531E's bit 25 → `[14:10] = 7`.
+  - Cleared the `0x23FFE` timeout (`→ 0x12D6`) so boot entered ThreadX and MMI (`0x0406xxxx`).
+  - Added regression test `aon_apb_ba_power_domain_274_278_handshake`.
+- **`SCI_ASSERT` / diag-packetizer disassembly (`0x1260..=0x12D6`):**
+  - `0x1294: bl 0xB2A` formats `(exp, file, line)` into `r6`; `0x129C..=0x12A6` computes `strlen(r6)` (`0x6355C`) and passes `(r6, len)` to `0x549C`.
+  - `0x549C` is **not** plain `UART0` ASCII — it wraps payload bytes in an HDLC `0x7E`-framed diag packet (`0x7E`, 8-byte header from `0x589C`, payload, `0x7E`) via `0x53C2`, which is why plain `UART0` logging alone didn't expose assert text.
+  - `0x12B4..=0x12D6` calls `0x5494` (panel `DISPOFF`/`SLPIN`, LCDC disable, PMIC watchdog `0x1480 = 0x50`) and spins at `0x12D6: b .`.
+- **Root cause of the `~674M`-step watchdog assert (`0x1146 → 0x12B4 → 0x12D6`):**
+  - Watchdog node `0x0428_0DE0` enables around `~400–450M` steps (`timeout = 0x2BF20`).
+  - The APP loop (`0x14E08`) only kicks its heartbeat (`0x0428_0DE8`) on the idle branch (`0x14FBC`) when its message queue is empty. That ran once at step `~406M` (`heartbeat = 0x5A876`), after which the queue never emptied and periodic checker `0x2EB9A`/`0x2EB9B` asserted around `~674M` steps.
+  - APP TCB (`0x0408_2AE8`) was alive (`TX_DELAY`), repeatedly traversing `0x82D1D26 → 0x82D1B2C → 0x82D0DD8 → 0x82FBD44 / 0x82FBD00 → 0x8311xxx → 0x817B378` (`mDelay(1)`).
+  - The SC6531BA picture/JPEG block (`0x2020_0000` / `0x2021_0000`) was unmodeled (reads returned `0`), so `CTRL_DONE` (bit 7) polls via helper `0x817CD24` (`0x82FBD00`, `0x8311208`) burned up to `0x1FFFFF` iterations each and routed into the retry/`mDelay` failure path, starving `0x14FBC`.
+
+### 41. Status-Level Picture/JPEG Block (`src/periph/picture.rs`, `0x2020_0000` / `0x2021_0000`)
+- **Design & scope:** Zero-dependency status-level model derived from `iPro` driver disassembly + Nokia 105 reference `/mnt/hdd/nokia105-emu/jpeg_hw.py`. Registered in `src/periph/mod.rs` and wired into `src/bus/sc6531e.rs` (`read`/`write` dispatch, `sync_picture_irq()`, and AHB-syscon `0x2050_1040` reset hook). Decoded planes and converter output are intentionally **not** written to PSRAM yet.
+- **Modeled register semantics:**
+  - `CTRL` (`0x2020_0000`): read returns `reg | CTRL_DONE` (bit 7 = `0x80`).
+  - `STREAM_STATE`: bit 31 `STREAM_READY` (plus `0x8`); `DECODE` bit 30 (`DECODE_BAD`) stays clear; `BUSY = 0`.
+  - `BAND_START` (`0x2021_1818`) + `BAND_MCUS`/grid → advances `PROGRESS`, sets `BAND_SEL` (bit 2 when all MCUs done) / `SEL_DONE`.
+  - `CONVERT` (`0x2020_0130`): start bit self-clears, updates `LINES`, raises `INT_CONVERTED` (`0x10` / bit 4).
+  - `INT_STS` / `INT_EN` (`0x2020_0024`) / `INT_CLR` (`0x2020_0028`, W1C) → IRQ line `38` (`INTC1` bit 6).
+  - Decoder reset on `STREAM_WORDS` (`0x2021_0400`) bit 31, plus reset bits hook on `0x2050_1040`.
+- **SC6531E compatibility:** `0x2020_0000..=0x2021_FFFF` exists on SC6531E as well (per `jpeg_hw.py`) and was previously unhandled; Stage 1 payloads (`retris`/`fpdoom`/`fpmenu`) do not use it, and all pre-existing tests pass.
+- **`460M`-step driver flow trace (`SC6531_TRACE_PIC`):**
+  - `0x8311208` `CTRL_DONE` poll completed immediately.
+  - `0x82EE026` band decode completed (`BAND_SEL=1`, `BAND_START`, `MCU_COUNT`, `DECODE`), followed by cleanup `0x82FBD44` (clearing `0x2021_0400` top bits, `0x2021_1818 = 0`, `mDelay(1)`, `0x2050_0070 = 2`, `0x2050_0020`/`0x30 = 8`, clearing `CTRL` bit 3).
+  - Converter path (`0x0401xxxx`) completed: `0x0402_B41C` `INT_EN = 0xFFFF`, `0x0402_B3B4` `INT_CLR = 0x200` (`INT_BAND`), `0x0401_C4BC` `ORDER = 0x14001`, `0x0401_C508` `ORDER = 0x14009`, `0x0401_C524` `CONVERT = 0x3`, `0x0402_B3B4` `INT_CLR = 0x10` (`INT_CONVERTED`), then power-down `CTRL = 0` / `0x80` writes (`0x0402_B104`/`0x0402_B118`).
+- **Tests (`tests/sc6531e_bus.rs`, now `52` bus tests):** Added `4` `picture_*` regression tests covering `CTRL_DONE`/storage, band progress + `SEL_DONE` + stream reset, `INT` enable/clear → `INTC1` bit 6, and converter start/`LINES`/reset.
+
+### 42. `2B`-Step Watchdog Soak, Diagnostic Cleanup, Gates & Open Items (`3310bf3`)
+- **Headless verification (`/tmp/ipro_with_nv.bin`, `--chip ba --headless`):**
+  - **`460M` steps:** `cycles = 850,001,109`, `PC = 0x4000_0334` (ThreadX idle, `T = 0`, `MMU = 1`), `zip_decodes = 1,535`, `unhandled_mmio = 92`.
+  - **`800M` steps (`--stop-pc 0x00001cfc`):** `31.674 s`, `cycles = 1,475,914,761`, `PC = 0x0006_5B64` (kernel, `T = 0`), `zip_decodes = 1,684`, `unhandled_mmio = 92`, zero asserts; APP heartbeat at `0x0428_0DE8` advanced **`0x5A876 → 0xA72ED`** (within timeout `0x2BF20`, watchdog node still enabled).
+  - **`2B` steps (`--stop-pc 0x00001cfc`):** `76.954 s`, `cycles = 3,688,941,753`, `PC = 0x4000_0334` (ThreadX idle WFI), `zip_decodes = 1,735`, `unhandled_mmio = 92`, zero asserts.
+  - **Release sanity check:** `100M` steps with no env vars reached kernel code cleanly (Thumb, `MMU = 1`).
+- **Before vs. after picture model (pre-fix `500M` → post-fix `460M–2B`):**
+  - `unhandled_mmio`: **`355 → 92`** (remaining 92 are pre-existing `0x8400_0000`/`0x8600_2000` host/HOB and SPI2 boot-code accesses; zero picture-related sites).
+  - `lcdc_copies`: **`5 → 13`**; `window_w`: `34 → 78` (`460M`) / `96` (later idle summary), `window_r = 4`.
+  - `buf_040d4500_nz`: **`740 → 20,480`** (entire `128×160` composition buffer non-zero).
+  - `last_refresh`: `128×20` strip at `0x040F_1300` (`68,096,768`), `layer_enabled = false`, `bg_color = 0`, `osd1 = None`, `capture: ToPanel` (pre-fix `500M`: `128×160` at `0x040E_8700` / `68,060,928`, `layer_enabled = false`).
+- **Temporary diagnostic cleanup:**
+  - Removed from `src/main.rs`: `dump_guest_bytes`, `format_bytes`, `SC6531_DUMP_ASSERT`, `SC6531_WATCH_PSRAM` (plus the dangling `watch_psram`/`watch_reports`/`watch_prev` `E0425` block left mid-edit), `SC6531_TRACE_APP_MSG`, `SC6531_DUMP_PSRAM`, `SC6531_DUMP_SRAM`, `bus.trace_pic = ...`, and the new `Display dbg`/`INTC/FB dbg`/`ADI EIC dbg` summary prints.
+  - Removed from `src/bus/sc6531e.rs` / `src/periph/adi.rs`: `trace_pic`/`pic_trace_count`/`pic_trace_seen` + trace blocks, `adi_trace` + call sites, and `debug_eic_state`.
+  - Preserved pre-existing `1ac7482` `dbg_*` counters (`dbg_mmio_r/w`, `dbg_lcdc_copies`, `dbg_window_r/w`, `dbg_timer_flushes`, `dbg_sdio`, `dbg_zip`) and CLI flags (`--chip`, `--stop-pc`, `--recon`, `--dump-fb`).
+  - Removed session `/tmp` artifacts (`/tmp/pic_trace.log`, `/tmp/pic_trace2.log`, `/tmp/psram_800m_ok.bin`, `/tmp/ba_800m.ppm`).
+- **Final gates (`3310bf3`):** `cargo check --offline --all-targets` (`0` warnings) · **`cargo test --offline` `112/112`** (`43` lib, `16` `armv5te`, `52` `sc6531e_bus`, `1` `single_step`; up from `103/103` at `1ac7482`) · `cargo build --offline --release` clean.
+- **Open items & minor review cleanups:**
+  - **Black panel framebuffer (`--dump-fb` at `800M` = uniform `#000000`):** pending trace to separate (a) status-only `picture.rs` writing no decoded YCbCr/RGB pixels to converter/scan buffers, (b) firmware parking in baseband-wait idle (`T_P_LAYER1`/`Q_P_LAYER1` GSM DSP gap, shared with SC6531E), or (c) an LCDC/panel window-copy mismatch (`128×20` strip at `0x040F_1300`, `layer_enabled = false`).
+  - `src/periph/adi.rs`: replace literal `0x680` in `adc_base()` with existing unused `ANA_ADC_BASE_E`/`ANA_ADC_BASE_BA` constants; switch BA tests to call `adi.set_chip(ChipVariant::Sc6531ba)` instead of mutating `adi.chip` directly; note `Adi::set_chip()` is currently one-way (safe while `boot_request` creates a fresh bus).
+  - `src/bus/sc6531e.rs`: simplify `ba_dsp_shm_offset()` from `self.chip || self.adi.chip` to `self.chip`.
+  - `src/periph/picture.rs`: guard `run_band` so `BAND_MCUS < cols` cannot round `asked / cols * cols` down to `0` and silently skip `mcus_done`/`INT_BAND`; note `STREAM_STATE` hardcodes `STREAM_READY | 0x8` and `START` (`0x2021_0400`) only stores the written value.
+  - `src/cpu/arm.rs`: odd `imm8` words in `exec_vfp_ldm_stm` read/discard or write `0` rather than preserving a half-D register.
+  - `src/main.rs`: confirm whether the unhandled-MMIO printout cap (raised `40 → 200` during debugging) was reverted back to `40`.
+  - Pre-existing repo-wide items left out of this commit: unconditional `dbg_*` increments in bus hot paths and committed `examples/diag_*.rs` harnesses.

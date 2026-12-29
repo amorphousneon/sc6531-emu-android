@@ -344,7 +344,7 @@ pub enum OsdFormat {
     Argb8888,
 }
 
-/// Active `OSD1` overlay descriptor (`LCDC+0x50..+0x68`).
+/// Active `OSD` overlay descriptor (`LCDC+0x50`/`+0x80`/`+0xB0`, stride `0x30`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct OsdLayer {
     pub format: OsdFormat,
@@ -391,7 +391,7 @@ pub struct LcdcRefresh {
     pub pitch: usize,
     pub dst_x: usize,
     pub dst_y: usize,
-    pub osd1: Option<OsdLayer>,
+    pub osd: [Option<OsdLayer>; 3],
     pub capture: CaptureMode,
 }
 
@@ -411,6 +411,42 @@ impl Lcdc {
     #[inline]
     pub const fn irq_asserted(&self) -> bool {
         (self.irq_raw & self.irq_en) != 0
+    }
+
+    fn parse_osd(&self, base_off: u32, disp_size: u32) -> Option<OsdLayer> {
+        let osd_ctrl = *self.regs.get(&base_off).unwrap_or(&0);
+        if (osd_ctrl & 1) == 0 {
+            return None;
+        }
+        let &word_addr = self.regs.get(&(base_off + 0x04))?;
+        let base_addr = word_addr.wrapping_shl(2);
+        if !(0x0400_0000..0x1440_0000).contains(&base_addr) {
+            return None;
+        }
+        let size = *self.regs.get(&(base_off + 0x0C)).unwrap_or(&disp_size);
+        let width = (size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+        let height = ((size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+        let pitch_raw = *self.regs.get(&(base_off + 0x10)).unwrap_or(&(width as u32)) as usize;
+        let pitch = if pitch_raw == 0 { width } else { pitch_raw };
+        let pos = *self.regs.get(&(base_off + 0x14)).unwrap_or(&0);
+        let dst_x = (pos & 0xFFFF) as usize;
+        let dst_y = ((pos >> 16) & 0xFFFF) as usize;
+        let alpha = (*self.regs.get(&(base_off + 0x18)).unwrap_or(&0xFF) & 0xFF) as u8;
+        let format = if (osd_ctrl & 0x30) == 0x30 {
+            OsdFormat::Argb8888
+        } else {
+            OsdFormat::Rgb565
+        };
+        Some(OsdLayer {
+            format,
+            base_addr,
+            width,
+            height,
+            pitch,
+            dst_x,
+            dst_y,
+            alpha,
+        })
     }
 
     pub fn read32(&self, offset: u32) -> u32 {
@@ -499,44 +535,11 @@ impl Lcdc {
             let disp_h = ((disp_size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
             let bg_color = rgb888_to_rgb565(*self.regs.get(&0x10).unwrap_or(&0));
             let img_ctrl = *self.regs.get(&0x20).unwrap_or(&0);
-            let osd1 = {
-                let osd_ctrl = *self.regs.get(&0x50).unwrap_or(&0);
-                if (osd_ctrl & 1) != 0
-                    && let Some(&word_addr) = self.regs.get(&0x54)
-                {
-                    let base_addr = word_addr.wrapping_shl(2);
-                    if (0x0400_0000..0x1440_0000).contains(&base_addr) {
-                        let size = *self.regs.get(&0x5C).unwrap_or(&disp_size);
-                        let width = (size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
-                        let height = ((size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
-                        let pitch_raw = *self.regs.get(&0x60).unwrap_or(&(width as u32)) as usize;
-                        let pitch = if pitch_raw == 0 { width } else { pitch_raw };
-                        let pos = *self.regs.get(&0x64).unwrap_or(&0);
-                        let dst_x = (pos & 0xFFFF) as usize;
-                        let dst_y = ((pos >> 16) & 0xFFFF) as usize;
-                        let alpha = (*self.regs.get(&0x68).unwrap_or(&0xFF) & 0xFF) as u8;
-                        let format = if (osd_ctrl & 0x30) == 0x30 {
-                            OsdFormat::Argb8888
-                        } else {
-                            OsdFormat::Rgb565
-                        };
-                        Some(OsdLayer {
-                            format,
-                            base_addr,
-                            width,
-                            height,
-                            pitch,
-                            dst_x,
-                            dst_y,
-                            alpha,
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
+            let osd = [
+                self.parse_osd(0x50, disp_size),
+                self.parse_osd(0x80, disp_size),
+                self.parse_osd(0xB0, disp_size),
+            ];
             let refresh = if let Some(&word_addr) = self.regs.get(&0x24) {
                 let base_addr = word_addr.wrapping_shl(2);
                 if (0x0400_0000..0x1440_0000).contains(&base_addr) {
@@ -550,7 +553,7 @@ impl Lcdc {
                     let dst_y = ((pos >> 16) & 0xFFFF) as usize;
                     let img_is_full_argb_base = (img_ctrl & 1) == 0
                         && (img_ctrl & 0x30) == 0x10
-                        && osd1.is_some_and(|o| {
+                        && osd[0].is_some_and(|o| {
                             o.format == OsdFormat::Argb8888
                                 && o.dst_x == 0
                                 && o.dst_y == 0
@@ -568,7 +571,7 @@ impl Lcdc {
                         pitch,
                         dst_x,
                         dst_y,
-                        osd1,
+                        osd,
                         capture,
                     }
                 } else {
@@ -583,7 +586,7 @@ impl Lcdc {
                         pitch: 0,
                         dst_x: 0,
                         dst_y: 0,
-                        osd1,
+                        osd,
                         capture,
                     }
                 }
@@ -609,7 +612,7 @@ impl Lcdc {
                         pitch: disp_w,
                         dst_x: 0,
                         dst_y: 0,
-                        osd1,
+                        osd,
                         capture,
                     }
                 } else {
@@ -624,7 +627,7 @@ impl Lcdc {
                         pitch: 0,
                         dst_x: 0,
                         dst_y: 0,
-                        osd1,
+                        osd,
                         capture,
                     }
                 }

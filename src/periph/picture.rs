@@ -242,7 +242,7 @@ impl Picture {
     }
 
     /// Fake one decode band: advance `PROGRESS` by `BAND_MCUS` MCUs and latch
-    /// `INT_BAND` (capped at the `GRID` MCU total, whole MCU rows only).
+    /// `INT_BAND` (capped at the `GRID` MCU total).
     fn run_band(&mut self) {
         let cols = self.grid_cols();
         let total = cols * self.grid_rows();
@@ -250,8 +250,13 @@ impl Picture {
             return;
         }
         let asked = self.reg(BAND_MCUS) & 0xFFFF;
-        // A band is whole MCU rows.
-        let mut count = asked / cols * cols;
+        // Whole MCU rows when requested >= cols; otherwise advance by the requested
+        // count (minimum 1 if non-zero) so small `BAND_MCUS` values still complete.
+        let mut count = if asked >= cols {
+            asked / cols * cols
+        } else {
+            asked
+        };
         count = count.min(total - self.mcus_done);
         if count == 0 {
             return;
