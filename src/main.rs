@@ -19,7 +19,7 @@ struct CliArgs {
     stop_pc: Option<u32>,
     dump_fb: Option<PathBuf>,
     verbose: bool,
-    chip: ChipVariant,
+    chip: Option<ChipVariant>,
 }
 
 fn parse_hex_u32(s: &str) -> Result<u32, String> {
@@ -40,7 +40,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut stop_pc: Option<u32> = None;
     let mut dump_fb: Option<PathBuf> = None;
     let mut verbose = false;
-    let mut chip = ChipVariant::Sc6531e;
+    let mut chip: Option<ChipVariant> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -69,11 +69,11 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--chip" => {
                 let c = args.next().ok_or("missing chip after --chip")?;
-                chip = match c.to_ascii_lowercase().as_str() {
+                chip = Some(match c.to_ascii_lowercase().as_str() {
                     "e" | "6531e" | "sc6531e" => ChipVariant::Sc6531e,
                     "ba" | "da" | "6531ba" | "6531da" | "sc6531ba" | "sc6531da" => ChipVariant::Sc6531ba,
                     _ => return Err(format!("unknown --chip value '{c}' (expected e|ba|da)")),
-                };
+                });
             }
             "--headless" => headless = true,
             "--recon" => {
@@ -103,7 +103,7 @@ fn parse_args() -> Result<CliArgs, String> {
                      \n\
                      Desktop GUI (no --bin/--flash): loads ~/.config/sc6531e-emu/profiles.toml\n\
                      CLI overrides: [--bin <path>] [--load-addr 0x14000000] [--entry <hex>]\n\
-                     \x20              [--flash <path>] [--sd <path>]\n\
+                     \x20              [--flash <path>] [--sd <path>] [--chip e|ba|da]\n\
                      Headless:      --headless|--recon [--bin <path>|--flash <path>] --steps <N>\n\
                      \x20              [--stop-pc <hex>] [--dump-fb <out.ppm>] [--verbose]"
                 );
@@ -189,6 +189,7 @@ fn build_gui_startup(args: &CliArgs) -> GuiStartup {
         {
             profile.show_body = saved.show_body;
         }
+        profile.chip = args.chip.unwrap_or(ChipVariant::Sc6531e);
         apply_sd_override(&mut profile, args.sd.as_ref());
         Some(CliBoot {
             profile,
@@ -198,6 +199,9 @@ fn build_gui_startup(args: &CliArgs) -> GuiStartup {
     } else if let (Some(sd), Some(saved)) = (&args.sd, store.active_profile().cloned()) {
         // `--sd` without `--bin`/`--flash`: override the active profile's SD image.
         let mut profile = saved;
+        if let Some(c) = args.chip {
+            profile.chip = c;
+        }
         apply_sd_override(&mut profile, Some(sd));
         let entry = match profile.mode {
             BootMode::Stage1BareMetal => args.load_addr,
@@ -239,7 +243,7 @@ fn main() {
     }
 
     let mut bus = Sc6531eBus::new();
-    bus.set_chip(args.chip);
+    bus.set_chip(args.chip.unwrap_or(ChipVariant::Sc6531e));
 
     if let Some(flash_path) = &args.flash {
         let data = fs::read(flash_path).unwrap_or_else(|e| {
