@@ -6,16 +6,18 @@
 
 pub mod body;
 pub mod dialogs;
+pub mod keymap_editor;
 pub mod sd_editor;
 pub mod theme;
 pub mod worker;
 
 use crate::bus::Sc6531eBus;
 use crate::config::{
-    BootMode, ChipVariant, Profile, ProfileStore, assets_dir, expand_tilde_path, profiles_path,
+    BootMode, ChipVariant, KeymapProfile, Profile, ProfileStore, assets_dir,
+    discover_custom_keymaps, expand_tilde_path, profiles_path, sc_code,
 };
 use crate::cpu::Cpu;
-use crate::periph::{FB_HEIGHT, FB_WIDTH, Keypad, PanelLayout, key_code};
+use crate::periph::{FB_HEIGHT, FB_WIDTH, Keypad, PanelLayout, key_code, keypad::rc};
 use body::{BODY_KEY_CODES, KEY_POWER, ShellOverlay};
 use dialogs::DialogResult;
 use eframe::egui;
@@ -371,6 +373,108 @@ fn blank_opaque_rgba(w: usize, h: usize) -> Vec<u8> {
     v
 }
 
+fn dpad_sc_for_dir(dir: DpadDir) -> u8 {
+    match dir {
+        DpadDir::Up => sc_code::UP,
+        DpadDir::Down => sc_code::DOWN,
+        DpadDir::Left => sc_code::LEFT,
+        DpadDir::Right => sc_code::RIGHT,
+    }
+}
+
+fn rotate_dpad_dir(orient: Orientation, dir: DpadDir) -> DpadDir {
+    match (orient, dir) {
+        (Orientation::Deg0, d) => d,
+        (Orientation::Deg90Cw, DpadDir::Up) => DpadDir::Left,
+        (Orientation::Deg90Cw, DpadDir::Right) => DpadDir::Up,
+        (Orientation::Deg90Cw, DpadDir::Down) => DpadDir::Right,
+        (Orientation::Deg90Cw, DpadDir::Left) => DpadDir::Down,
+        (Orientation::Deg180, DpadDir::Up) => DpadDir::Down,
+        (Orientation::Deg180, DpadDir::Down) => DpadDir::Up,
+        (Orientation::Deg180, DpadDir::Left) => DpadDir::Right,
+        (Orientation::Deg180, DpadDir::Right) => DpadDir::Left,
+        (Orientation::Deg270Cw, DpadDir::Up) => DpadDir::Right,
+        (Orientation::Deg270Cw, DpadDir::Right) => DpadDir::Down,
+        (Orientation::Deg270Cw, DpadDir::Down) => DpadDir::Left,
+        (Orientation::Deg270Cw, DpadDir::Left) => DpadDir::Up,
+    }
+}
+
+fn sc_code_to_canonical(sc: u8) -> Option<u8> {
+    match sc {
+        sc_code::LSOFT => Some(key_code::LSOFT),
+        sc_code::RSOFT => Some(key_code::RSOFT),
+        sc_code::CALL => Some(key_code::DIAL),
+        sc_code::UP => Some(key_code::UP),
+        sc_code::DOWN => Some(key_code::DOWN),
+        sc_code::LEFT => Some(key_code::LEFT),
+        sc_code::RIGHT => Some(key_code::RIGHT),
+        sc_code::OK => Some(key_code::CENTER),
+        sc_code::DIGIT_0 => Some(key_code::DIGIT_0),
+        sc_code::DIGIT_1 => Some(key_code::DIGIT_1),
+        sc_code::DIGIT_2 => Some(key_code::DIGIT_2),
+        sc_code::DIGIT_3 => Some(key_code::DIGIT_3),
+        sc_code::DIGIT_4 => Some(key_code::DIGIT_4),
+        sc_code::DIGIT_5 => Some(key_code::DIGIT_5),
+        sc_code::DIGIT_6 => Some(key_code::DIGIT_6),
+        sc_code::DIGIT_7 => Some(key_code::DIGIT_7),
+        sc_code::DIGIT_8 => Some(key_code::DIGIT_8),
+        sc_code::DIGIT_9 => Some(key_code::DIGIT_9),
+        sc_code::STAR => Some(key_code::STAR),
+        sc_code::HASH => Some(key_code::HASH),
+        _ => None,
+    }
+}
+
+fn arrow_dir_for_key(key: egui::Key) -> Option<DpadDir> {
+    match key {
+        egui::Key::ArrowUp => Some(DpadDir::Up),
+        egui::Key::ArrowDown => Some(DpadDir::Down),
+        egui::Key::ArrowLeft => Some(DpadDir::Left),
+        egui::Key::ArrowRight => Some(DpadDir::Right),
+        _ => None,
+    }
+}
+
+/// Resolve the active `(host_key -> (hw_code, optional canonical body highlight))`
+/// bindings from a [`KeymapProfile`], preserving D-pad orientation rotation for
+/// default arrow bindings and `Backspace -> KEY_POWER` when unbound.
+fn active_keyboard_bindings(
+    keymap: &KeymapProfile,
+    dpad_orient: Orientation,
+) -> (Vec<(egui::Key, u8, Option<u8>)>, bool) {
+    let mut out = Vec::new();
+    let mut claims_backspace = false;
+    for (r, row) in keymap.cells.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            let Some(action) = cell else { continue };
+            let Some(name) = action.host_key.as_deref() else { continue };
+            let Some(key) = keymap_editor::parse_host_key(name) else { continue };
+            if key == egui::Key::Backspace {
+                claims_backspace = true;
+            }
+            // Apply automatic / F2 / F4 D-pad rotation when an arrow key is bound
+            // to a standard D-pad direction.
+            if let Some(dir) = arrow_dir_for_key(key)
+                && let Some(sc) = action.sc_code
+                && sc == dpad_sc_for_dir(dir)
+            {
+                let rot_dir = rotate_dpad_dir(dpad_orient, dir);
+                let rot_sc = dpad_sc_for_dir(rot_dir);
+                if let Some(hw) = keymap.lookup_by_sc_code(rot_sc) {
+                    out.push((key, hw, sc_code_to_canonical(rot_sc)));
+                    continue;
+                }
+            }
+            let hw = rc(r as u8, c as u8);
+            let canonical = action.sc_code.and_then(sc_code_to_canonical);
+            out.push((key, hw, canonical));
+        }
+    }
+    (out, claims_backspace)
+}
+
+#[allow(dead_code)]
 fn keyboard_bindings(dpad_orient: Orientation) -> [(egui::Key, u8); 21] {
     [
         (egui::Key::ArrowUp, dpad_orient.remap_dpad(DpadDir::Up)),
@@ -519,6 +623,15 @@ pub struct EmulatorApp {
     // Optional interactive FAT32 SD image editor window
     sd_editor: Option<sd_editor::SdEditor>,
 
+    // Decoupled keymap state + custom keymap editor window
+    active_keymap: KeymapProfile,
+    active_keymap_spec: Option<String>,
+    active_keymap_path: Option<PathBuf>,
+    custom_keymaps: Vec<(PathBuf, KeymapProfile)>,
+    keymap_editor: Option<keymap_editor::KeymapEditor>,
+    raw_key_filter: KeyFilter,
+    prev_raw_hw_down: Vec<u8>,
+
     // Worker bridge
     cli_load_addr: Option<u32>,
     cli_entry: Option<u32>,
@@ -595,6 +708,18 @@ impl EmulatorApp {
         let cli_entry = cli_override.as_ref().and_then(|c| c.entry);
         let cli_active = cli_override.is_some();
 
+        let initial_profile = cli_override
+            .as_ref()
+            .map(|c| &c.profile)
+            .or_else(|| store.active_profile());
+        let initial_chip = initial_profile
+            .map(|p| p.chip)
+            .unwrap_or(ChipVariant::Sc6531e);
+        let active_keymap_spec = initial_profile.and_then(|p| p.keymap.clone());
+        let (active_keymap, active_keymap_path) =
+            resolve_active_keymap(active_keymap_spec.as_deref(), initial_chip);
+        let custom_keymaps = discover_custom_keymaps();
+
         let pending_start = if let Some(machine) = initial_machine {
             PendingStart::Machine(machine)
         } else if let Some(cli) = cli_override {
@@ -623,6 +748,13 @@ impl EmulatorApp {
             editor_error: None,
             pending_dialog: None,
             sd_editor: None,
+            active_keymap,
+            active_keymap_spec,
+            active_keymap_path,
+            custom_keymaps,
+            keymap_editor: None,
+            raw_key_filter: KeyFilter::new(),
+            prev_raw_hw_down: Vec::new(),
             cli_load_addr,
             cli_entry,
             worker_tx: None,
@@ -791,8 +923,54 @@ impl EmulatorApp {
                 pressed: false,
             });
         }
+        for &hw_code in &self.prev_raw_hw_down {
+            self.send_cmd(WorkerCommand::RawKeyEvent {
+                hw_code,
+                pressed: false,
+            });
+        }
         self.key_filter.clear();
+        self.raw_key_filter.clear();
+        self.prev_raw_hw_down.clear();
         self.virtual_down.clear();
+    }
+
+    fn apply_keymap_live(
+        &mut self,
+        keymap: KeymapProfile,
+        spec: Option<String>,
+        path: Option<PathBuf>,
+    ) {
+        self.release_all_inputs();
+        self.active_keymap = keymap.clone();
+        self.active_keymap_spec = spec;
+        self.active_keymap_path = path;
+        self.send_cmd(WorkerCommand::SetKeymap(keymap));
+    }
+
+    fn open_keymap_editor(&mut self) {
+        if self.keymap_editor.is_none() {
+            self.keymap_editor = Some(keymap_editor::KeymapEditor::new(
+                self.active_keymap.clone(),
+                self.active_keymap_path.clone(),
+            ));
+        }
+    }
+
+    fn refresh_custom_keymaps(&mut self) {
+        self.custom_keymaps = discover_custom_keymaps();
+    }
+
+    fn current_chip(&self) -> ChipVariant {
+        if self.cli_active
+            && let Some(p) = &self.cli_profile
+        {
+            return p.chip;
+        }
+        self.store
+            .active_profile()
+            .map(|p| p.chip)
+            .unwrap_or(ChipVariant::Sc6531e)
     }
 
     fn reboot_with_request(&mut self, req: BootRequest) {
@@ -801,6 +979,11 @@ impl EmulatorApp {
         self.last_dpad_orient = Orientation::Deg0;
         self.body_pressed_now.clear();
         self.overlay_error = None;
+        let (km, km_path) =
+            resolve_active_keymap(req.profile.keymap.as_deref(), req.profile.chip);
+        self.active_keymap = km;
+        self.active_keymap_spec = req.profile.keymap.clone();
+        self.active_keymap_path = km_path;
         self.send_cmd(WorkerCommand::RebootRequest(req));
         // Re-apply the toolbar panel layout override to the fresh bus.
         if self.layout != PanelLayout::Auto {
@@ -902,6 +1085,30 @@ impl EmulatorApp {
                 format!("could not save profiles.toml after updating '{name}': {err}")
             })?;
             Ok(format!("attached to active profile '{name}' (sd slot)"))
+        }
+    }
+
+    fn show_keymap_editor(&mut self, ctx: &egui::Context) {
+        let Some(mut editor) = self.keymap_editor.take() else {
+            return;
+        };
+        let result = editor.show(ctx, self.hud_key);
+        if result.refresh_custom_list {
+            self.refresh_custom_keymaps();
+        }
+        if let Some((km, path)) = result.apply_live {
+            let spec = path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            self.apply_keymap_live(km, spec, path);
+        } else if let Some(deleted) = result.deleted_path
+            && self.active_keymap_path.as_deref() == Some(deleted.as_path())
+        {
+            let chip = self.current_chip();
+            self.apply_keymap_live(KeymapProfile::default_for_chip(chip), None, None);
+        }
+        if !result.close {
+            self.keymap_editor = Some(editor);
         }
     }
 
@@ -1126,17 +1333,46 @@ impl EmulatorApp {
 
     fn poll_input(
         &mut self,
-        keyboard_down: &HashMap<u8, bool>,
+        keyboard_raw_down: &[u8],
+        power_down: bool,
         virtual_now: &[u8],
     ) {
         let now = Instant::now();
         let mode = self.sensitivity;
-        let mut combined = keyboard_down.clone();
-        for &code in virtual_now {
-            combined.insert(code, true);
+
+        // 1. Raw matrix keyboard events (exact `(col << 4) | row` from active KeymapProfile).
+        let mut all_raw_codes: Vec<u8> = self.prev_raw_hw_down.clone();
+        for &hw in keyboard_raw_down {
+            if !all_raw_codes.contains(&hw) {
+                all_raw_codes.push(hw);
+            }
         }
+        let mut next_raw_down = Vec::new();
+        for &hw_code in &all_raw_codes {
+            let down = keyboard_raw_down.contains(&hw_code);
+            if down {
+                next_raw_down.push(hw_code);
+            }
+            if let Some(pressed) = self.raw_key_filter.shape_event(hw_code, down, mode, now) {
+                if mode == KeySensitivity::TapOnly && pressed {
+                    self.send_cmd(WorkerCommand::RawKeyEvent {
+                        hw_code,
+                        pressed: true,
+                    });
+                    self.send_cmd(WorkerCommand::RawKeyEvent {
+                        hw_code,
+                        pressed: false,
+                    });
+                } else {
+                    self.send_cmd(WorkerCommand::RawKeyEvent { hw_code, pressed });
+                }
+            }
+        }
+        self.prev_raw_hw_down = next_raw_down;
+
+        // 2. On-screen phone body clicks + default Power key (canonical codes remapped by bus).
         for &code in BODY_KEY_CODES {
-            let down = combined.get(&code).copied().unwrap_or(false);
+            let down = virtual_now.contains(&code) || (code == KEY_POWER && power_down);
             if let Some(pressed) = self.key_filter.shape_event(code, down, mode, now) {
                 if mode == KeySensitivity::TapOnly && pressed {
                     self.send_cmd(WorkerCommand::KeyEvent { code, pressed: true });
@@ -1168,6 +1404,7 @@ impl EmulatorApp {
         let editor_error = self.editor_error.clone();
         let frame_error = self.frame_error.clone();
         let notice = self.notice.clone();
+        let custom_keymaps_snapshot = self.custom_keymaps.clone();
         let has_banner = dialog_open
             || editor_error.is_some()
             || frame_error.is_some()
@@ -1480,6 +1717,59 @@ impl EmulatorApp {
                                                 ChipVariant::Sc6531ba,
                                                 "SC6531BA / DA",
                                             );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("Keymap:");
+                                            let selected_text = profile
+                                                .keymap
+                                                .as_deref()
+                                                .and_then(|spec| {
+                                                    KeymapProfile::by_preset_name(spec)
+                                                        .map(|p| p.name)
+                                                        .or_else(|| {
+                                                            Path::new(spec)
+                                                                .file_stem()
+                                                                .map(|s| s.to_string_lossy().into_owned())
+                                                        })
+                                                })
+                                                .unwrap_or_else(|| "Auto (chip default)".to_string());
+                                            egui::ComboBox::from_id_source("profile_keymap_select")
+                                                .selected_text(selected_text)
+                                                .width(200.0)
+                                                .show_ui(ui, |ui| {
+                                                    if ui
+                                                        .selectable_label(
+                                                            profile.keymap.is_none(),
+                                                            "Auto (chip default)",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        profile.keymap = None;
+                                                    }
+                                                    ui.separator();
+                                                    for (id, preset) in KeymapProfile::built_in_presets() {
+                                                        let sel = profile
+                                                            .keymap
+                                                            .as_deref()
+                                                            .is_some_and(|s| s.eq_ignore_ascii_case(id));
+                                                        if ui
+                                                            .selectable_label(sel, &preset.name)
+                                                            .clicked()
+                                                        {
+                                                            profile.keymap = Some(id.to_string());
+                                                        }
+                                                    }
+                                                    if !custom_keymaps_snapshot.is_empty() {
+                                                        ui.separator();
+                                                        for (path, km) in &custom_keymaps_snapshot {
+                                                            let ps = path.to_string_lossy().into_owned();
+                                                            let sel = profile.keymap.as_deref() == Some(ps.as_str());
+                                                            if ui.selectable_label(sel, &km.name).clicked() {
+                                                                profile.keymap = Some(ps);
+                                                            }
+                                                        }
+                                                    }
+                                                });
                                         });
                                     });
                                 }
@@ -1878,8 +2168,9 @@ impl eframe::App for EmulatorApp {
         }
         self.last_focused = focused;
 
-        // Existing global keyboard shortcuts (disabled while editing paths).
-        let editor_open = self.show_editor || self.sd_editor.is_some();
+        // Existing global keyboard shortcuts (disabled while editing paths or keymaps).
+        let editor_open =
+            self.show_editor || self.sd_editor.is_some() || self.keymap_editor.is_some();
         let (rotate_pressed, layout_pressed, key_rot_pressed) = if editor_open {
             (false, false, false)
         } else {
@@ -1908,6 +2199,8 @@ impl eframe::App for EmulatorApp {
         let mut toggle_body = false;
         let mut open_editor = false;
         let mut open_sd_editor = false;
+        let mut open_keymap_editor = false;
+        let mut switch_keymap: Option<(KeymapProfile, Option<String>, Option<PathBuf>)> = None;
         let mut cycle_rot_btn = false;
         let mut cycle_layout_btn = false;
         let mut cycle_key_rot_btn = false;
@@ -1991,6 +2284,61 @@ impl eframe::App for EmulatorApp {
                                 open_sd_editor = true;
                             }
                             ui.separator();
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Keymap").small().color(theme::MUTED),
+                                )
+                                .selectable(false),
+                            );
+                            let km_label = if self.active_keymap.name.chars().count() > 20 {
+                                let mut s: String =
+                                    self.active_keymap.name.chars().take(19).collect();
+                                s.push('…');
+                                s
+                            } else {
+                                self.active_keymap.name.clone()
+                            };
+                            egui::ComboBox::from_id_source("keymap_switcher")
+                                .selected_text(RichText::new(km_label).color(theme::TEXT))
+                                .width(156.0)
+                                .show_ui(ui, |ui| {
+                                    for (id, preset) in KeymapProfile::built_in_presets() {
+                                        let is_active = self.active_keymap_path.is_none()
+                                            && self.active_keymap.name == preset.name;
+                                        if ui
+                                            .selectable_label(is_active, &preset.name)
+                                            .clicked()
+                                        {
+                                            switch_keymap = Some((preset, Some(id.to_string()), None));
+                                        }
+                                    }
+                                    if !self.custom_keymaps.is_empty() {
+                                        ui.separator();
+                                        for (path, km) in &self.custom_keymaps {
+                                            let is_active = self.active_keymap_path.as_deref()
+                                                == Some(path.as_path());
+                                            if ui.selectable_label(is_active, &km.name).clicked() {
+                                                switch_keymap = Some((
+                                                    km.clone(),
+                                                    Some(path.to_string_lossy().into_owned()),
+                                                    Some(path.clone()),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.selectable_label(false, "Edit / New Custom…").clicked() {
+                                        open_keymap_editor = true;
+                                    }
+                                });
+                            if ui
+                                .button("Edit Keys…")
+                                .on_hover_text("Open custom keymap matrix editor (live hot-reload)")
+                                .clicked()
+                            {
+                                open_keymap_editor = true;
+                            }
+                            ui.separator();
                             if ui.button(paused_label).clicked() {
                                 toggle_pause = true;
                             }
@@ -2064,6 +2412,12 @@ impl eframe::App for EmulatorApp {
         if open_editor {
             self.open_profile_editor();
         }
+        if let Some((km, spec, path)) = switch_keymap {
+            self.apply_keymap_live(km, spec, path);
+        }
+        if open_keymap_editor {
+            self.open_keymap_editor();
+        }
         if open_sd_editor {
             self.open_sd_editor();
         }
@@ -2102,16 +2456,31 @@ impl eframe::App for EmulatorApp {
             self.last_dpad_orient = dpad_orient;
         }
 
-        // Keyboard states feed the same KeyFilter pipeline as virtual buttons.
+        // Keyboard states feed raw matrix coords directly from the active KeymapProfile,
+        // while preserving D-pad rotation for arrow keys and Backspace -> Power when unbound.
         let keyboard_enabled = !editor_open && !ctx.wants_keyboard_input() && focused;
-        let mut keyboard_down = HashMap::new();
+        let mut keyboard_raw_down: Vec<u8> = Vec::new();
+        let mut active_codes: Vec<u8> = Vec::new();
+        let mut power_down = false;
         if keyboard_enabled {
-            let bindings = keyboard_bindings(dpad_orient);
+            let (bindings, claims_backspace) =
+                active_keyboard_bindings(&self.active_keymap, dpad_orient);
             ctx.input(|inp| {
-                for (key, code) in bindings {
+                for (key, hw, canonical) in bindings {
                     if inp.key_down(key) {
-                        keyboard_down.insert(code, true);
+                        if !keyboard_raw_down.contains(&hw) {
+                            keyboard_raw_down.push(hw);
+                        }
+                        if let Some(code) = canonical
+                            && !active_codes.contains(&code)
+                        {
+                            active_codes.push(code);
+                        }
                     }
+                }
+                if !claims_backspace && inp.key_down(egui::Key::Backspace) {
+                    power_down = true;
+                    active_codes.push(KEY_POWER);
                 }
             });
         }
@@ -2129,15 +2498,6 @@ impl eframe::App for EmulatorApp {
         } else {
             out_dims.0 as f32 / out_dims.1.max(1) as f32
         };
-
-        // Active key codes for body highlight (virtual pointer keys highlight
-        // themselves via current pointer state; keyboard keys mirror here).
-        let mut active_codes: Vec<u8> = Vec::new();
-        for &code in keyboard_down.keys() {
-            if !active_codes.contains(&code) {
-                active_codes.push(code);
-            }
-        }
 
         // Slim monospace telemetry status bar with hover/wide key hints.
         let status_frame = egui::Frame::none()
@@ -2324,12 +2684,38 @@ impl eframe::App for EmulatorApp {
         let virtual_now =
             merge_virtual_down(&self.body_pressed_now, &body_clicked_now, &self.virtual_down);
         self.virtual_down = virtual_now.clone();
-        self.poll_input(&keyboard_down, &virtual_now);
+        self.poll_input(&keyboard_raw_down, power_down, &virtual_now);
 
-        // Profile and SD image editors (drawn last so they float above panels).
+        // Profile, keymap, and SD image editors (drawn last so they float above panels).
         self.show_profile_editor(ctx);
+        self.show_keymap_editor(ctx);
         self.show_sd_editor(ctx);
     }
+}
+
+fn resolve_active_keymap(
+    spec: Option<&str>,
+    chip: ChipVariant,
+) -> (KeymapProfile, Option<PathBuf>) {
+    let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (KeymapProfile::default_for_chip(chip), None);
+    };
+    if let Some(preset) = KeymapProfile::by_preset_name(spec) {
+        return (preset, None);
+    }
+    let expanded = expand_tilde_path(Path::new(spec));
+    if expanded.is_file()
+        && let Ok(km) = KeymapProfile::load_from_file(&expanded)
+    {
+        return (km, Some(expanded));
+    }
+    let in_dir = crate::config::keymaps_dir().join(spec);
+    if in_dir.is_file()
+        && let Ok(km) = KeymapProfile::load_from_file(&in_dir)
+    {
+        return (km, Some(in_dir));
+    }
+    (KeymapProfile::default_for_chip(chip), None)
 }
 
 /// Merge held virtual buttons with same-frame complete clicks.
@@ -2419,5 +2805,26 @@ mod tests {
             ),
             vec![key_code::DIGIT_5]
         );
+    }
+
+    #[test]
+    fn active_keyboard_bindings_rotates_arrows_and_respects_backspace_claim() {
+        let mut mixx = KeymapProfile::preset_mixx();
+        let (bindings, claims_bs) = active_keyboard_bindings(&mixx, Orientation::Deg0);
+        assert!(!claims_bs);
+        assert!(bindings.iter().any(|&(k, hw, _)| k == egui::Key::Num7 && hw == rc(0, 3)));
+        assert!(bindings.iter().any(|&(k, hw, _)| k == egui::Key::ArrowUp && hw == rc(1, 0)));
+
+        let (rot, _) = active_keyboard_bindings(&mixx, Orientation::Deg90Cw);
+        // 90° CW: Host Up -> Left (MIXX row 0, col 1).
+        assert!(rot.iter().any(|&(k, hw, _)| k == egui::Key::ArrowUp && hw == rc(0, 1)));
+
+        // Explicitly binding Backspace overrides KEY_POWER default.
+        if let Some(Some(rsoft)) = mixx.get_mut(1, 2) {
+            rsoft.host_key = Some("Backspace".to_string());
+        }
+        let (bindings2, claims_bs2) = active_keyboard_bindings(&mixx, Orientation::Deg0);
+        assert!(claims_bs2);
+        assert!(bindings2.iter().any(|&(k, hw, _)| k == egui::Key::Backspace && hw == rc(1, 2)));
     }
 }

@@ -6,6 +6,7 @@ mod cache;
 pub mod cp15;
 pub mod cpsr;
 pub mod thumb;
+pub mod vfp;
 
 pub use barrel::{ShiftResult, ShiftType, decode_imm12, shift_imm, shift_reg};
 pub use cp15::Cp15;

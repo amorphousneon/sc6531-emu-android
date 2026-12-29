@@ -6,7 +6,7 @@
 
 use super::{Orientation, auto_dpad_rotation};
 use crate::bus::{Bus, Sc6531eBus, mem_map};
-use crate::config::{BootMode, Profile, expand_tilde_path};
+use crate::config::{BootMode, KeymapProfile, Profile, expand_tilde_path};
 use crate::cpu::Cpu;
 use crate::periph::adi::PMIC_INTC1_BIT;
 use crate::periph::{FB_HEIGHT, FB_WIDTH, PanelLayout};
@@ -123,6 +123,10 @@ impl Default for FramePacket {
 #[derive(Clone, Debug)]
 pub enum WorkerCommand {
     KeyEvent { code: u8, pressed: bool },
+    /// Inject a raw hardware `(col << 4) | row` matrix coordinate directly.
+    RawKeyEvent { hw_code: u8, pressed: bool },
+    /// Hot-swap the active keypad matrix profile without resetting the VM.
+    SetKeymap(KeymapProfile),
     SetPaused(bool),
     Reboot(Profile),
     /// Reboot with explicit load-address/entry overrides (CLI startup flags).
@@ -141,6 +145,12 @@ pub fn boot_request(req: &BootRequest) -> Result<Machine, String> {
     let profile = &req.profile;
     let mut bus = Sc6531eBus::new();
     bus.set_chip(profile.chip);
+    if let Some(spec) = profile.keymap.as_deref()
+        && !spec.trim().is_empty()
+    {
+        let km = KeymapProfile::resolve_spec(spec, profile.chip)?;
+        bus.set_keymap(km);
+    }
     match profile.mode {
         BootMode::Stage1BareMetal => {
             if let Some(flash) = &profile.flash_bin {
@@ -515,6 +525,20 @@ impl Worker {
                     } else {
                         machine.bus.set_key(code, pressed);
                     }
+                    self.dirty = true;
+                }
+            }
+            WorkerCommand::RawKeyEvent { hw_code, pressed } => {
+                if let Some(machine) = self.machine.as_mut() {
+                    machine.bus.set_raw_key(hw_code, pressed);
+                    self.dirty = true;
+                }
+            }
+            WorkerCommand::SetKeymap(keymap) => {
+                if let Some(machine) = self.machine.as_mut() {
+                    machine.bus.keypad.clear();
+                    machine.bus.sync_keypad_irq();
+                    machine.bus.set_keymap(keymap);
                     self.dirty = true;
                 }
             }

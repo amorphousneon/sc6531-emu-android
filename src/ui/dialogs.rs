@@ -26,8 +26,33 @@ pub struct DialogPathsResult {
 enum PickSpec {
     ImageFile,
     SaveImage { suggested_name: String },
+    KeymapFile,
+    SaveKeymap { suggested_name: String },
     Directory { title: String },
     MultipleFiles,
+}
+
+/// Launch a non-blocking native open dialog filtered to `*.json` / `*.toml`.
+pub fn pick_keymap_file_async(
+    ctx: egui::Context,
+    start_dir: Option<PathBuf>,
+) -> Receiver<DialogPathsResult> {
+    spawn_paths_pick(ctx, start_dir, PickSpec::KeymapFile)
+}
+
+/// Launch a non-blocking native save dialog for a custom keymap file.
+pub fn pick_save_keymap_async(
+    ctx: egui::Context,
+    start_dir: Option<PathBuf>,
+    suggested_name: impl Into<String>,
+) -> Receiver<DialogPathsResult> {
+    spawn_paths_pick(
+        ctx,
+        start_dir,
+        PickSpec::SaveKeymap {
+            suggested_name: suggested_name.into(),
+        },
+    )
 }
 
 /// Launch a non-blocking native open dialog filtered to `*.img`.
@@ -110,6 +135,8 @@ fn paths_dialog_title(spec: &PickSpec) -> &str {
     match spec {
         PickSpec::ImageFile => "Select FAT32 .img image",
         PickSpec::SaveImage { .. } => "Save FAT32 SD image as",
+        PickSpec::KeymapFile => "Load custom keymap (.toml / .json)",
+        PickSpec::SaveKeymap { .. } => "Save custom keymap as",
         PickSpec::Directory { title } => title,
         PickSpec::MultipleFiles => "Add files to SD image",
     }
@@ -140,6 +167,18 @@ fn try_kdialog_paths(start_dir: Option<&Path>, spec: &PickSpec) -> Result<Vec<Pa
                 .arg(&suggested)
                 .arg("*.img|SD card images (*.img)");
         }
+        PickSpec::KeymapFile => {
+            cmd.arg("--getopenfilename")
+                .arg(&start)
+                .arg("*.toml *.json|Keymap files (*.toml *.json)");
+        }
+        PickSpec::SaveKeymap { suggested_name } => {
+            let mut suggested = start.clone();
+            suggested.push(suggested_name);
+            cmd.arg("--getsavefilename")
+                .arg(&suggested)
+                .arg("*.toml *.json|Keymap files (*.toml *.json)");
+        }
         PickSpec::Directory { .. } => {
             cmd.arg("--getexistingdirectory").arg(&start);
         }
@@ -169,6 +208,17 @@ fn try_zenity_paths(start_dir: Option<&Path>, spec: &PickSpec) -> Result<Vec<Pat
             cmd.arg("--save")
                 .arg("--confirm-overwrite")
                 .arg("--file-filter=SD card images (*.img) | *.img");
+            cmd.arg(format!("--filename={}", suggested.display()));
+        }
+        PickSpec::KeymapFile => {
+            cmd.arg("--file-filter=Keymap files (*.toml, *.json) | *.toml *.json");
+            cmd.arg(format!("--filename={}", start_with_slash(&start)));
+        }
+        PickSpec::SaveKeymap { suggested_name } => {
+            let suggested = start.join(suggested_name);
+            cmd.arg("--save")
+                .arg("--confirm-overwrite")
+                .arg("--file-filter=Keymap files (*.toml, *.json) | *.toml *.json");
             cmd.arg(format!("--filename={}", suggested.display()));
         }
         PickSpec::Directory { .. } => {

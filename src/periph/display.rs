@@ -9,6 +9,9 @@ use std::path::Path;
 pub const FB_WIDTH: usize = 128;
 pub const FB_HEIGHT: usize = 160;
 pub const FB_PIXELS: usize = FB_WIDTH * FB_HEIGHT; // 20,480 (128x160 or 160x128)
+pub const QVGA_WIDTH: usize = 240;
+pub const QVGA_HEIGHT: usize = 320;
+pub const MAX_FB_PIXELS: usize = QVGA_WIDTH * QVGA_HEIGHT; // 76,800 (240x320 or 320x240)
 
 /// Panel geometry mode (supports portrait `128×160` and landscape `160×128`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -56,6 +59,9 @@ pub struct Gc9106 {
     cur_col: u16,
     cur_row: u16,
     pub madctl: u8,
+    /// Latched once `LCDC` reports `disp_w > 160 || disp_h > 160` so partial QVGA
+    /// refreshes keep `240×320` / `320×240` geometry without shrinking back.
+    qvga: bool,
 }
 
 impl Default for Gc9106 {
@@ -67,7 +73,7 @@ impl Default for Gc9106 {
 impl Gc9106 {
     pub fn new() -> Self {
         Self {
-            framebuffer: vec![0u16; FB_PIXELS],
+            framebuffer: vec![0u16; MAX_FB_PIXELS],
             fb_width: FB_WIDTH,
             fb_height: FB_HEIGHT,
             layout_mode: PanelLayout::Auto,
@@ -84,6 +90,7 @@ impl Gc9106 {
             cur_col: 0,
             cur_row: 0,
             madctl: 0,
+            qvga: false,
         }
     }
 
@@ -94,7 +101,13 @@ impl Gc9106 {
             PanelLayout::Portrait128x160 => (FB_WIDTH, FB_HEIGHT),
             PanelLayout::Landscape160x128 => (FB_HEIGHT, FB_WIDTH),
             PanelLayout::Auto => {
-                if lcdc_width_hint > FB_WIDTH || (self.madctl & 0x20) != 0 {
+                if self.qvga {
+                    if lcdc_width_hint > QVGA_WIDTH || (self.madctl & 0x20) != 0 {
+                        (QVGA_HEIGHT, QVGA_WIDTH)
+                    } else {
+                        (QVGA_WIDTH, QVGA_HEIGHT)
+                    }
+                } else if lcdc_width_hint > FB_WIDTH || (self.madctl & 0x20) != 0 {
                     (FB_HEIGHT, FB_WIDTH)
                 } else {
                     (FB_WIDTH, FB_HEIGHT)
@@ -103,7 +116,18 @@ impl Gc9106 {
         }
     }
 
-    /// Update active framebuffer dimensions (both `128×160` and `160×128` fit `FB_PIXELS`).
+    /// Resolve effective `(width, height)` from `LCDC` `disp_size` (never `pitch`),
+    /// latching QVGA mode once `disp_w > 160 || disp_h > 160` in `Auto`.
+    pub fn effective_dims_for(&mut self, disp_w: usize, disp_h: usize) -> (usize, usize) {
+        if self.layout_mode == PanelLayout::Auto
+            && (disp_w > FB_HEIGHT || disp_h > FB_HEIGHT)
+        {
+            self.qvga = true;
+        }
+        self.effective_dims(disp_w)
+    }
+
+    /// Update active framebuffer dimensions (fits up to `240×320` / `320×240`).
     pub fn set_dims(&mut self, w: usize, h: usize) {
         debug_assert!(w * h <= self.framebuffer.len());
         let dims_changed = self.fb_width != w || self.fb_height != h;
@@ -112,10 +136,14 @@ impl Gc9106 {
         let max_c = w.saturating_sub(1) as u16;
         let max_r = h.saturating_sub(1) as u16;
         if dims_changed {
-            self.col_start = 0;
-            self.col_end = max_c;
-            self.row_start = 0;
-            self.row_end = max_r;
+            // Preserve valid pre-programmed QVGA CASET/RASET windows set before
+            // the first LCDC refresh promotes fb_width/fb_height.
+            if self.col_end > max_c || self.row_end > max_r {
+                self.col_start = 0;
+                self.col_end = max_c;
+                self.row_start = 0;
+                self.row_end = max_r;
+            }
         } else {
             self.col_start = self.col_start.min(max_c);
             self.col_end = self.col_end.min(max_c).max(self.col_start);
@@ -188,19 +216,27 @@ impl Gc9106 {
         self.params.push(byte);
         match self.cmd {
             0x2A if self.params.len() == 4 => {
-                // CASET: column address set
+                // CASET: column address set (allow up to QVGA bounds in Auto before first LCDC refresh).
                 let s = ((self.params[0] as u16) << 8) | (self.params[1] as u16);
                 let e = ((self.params[2] as u16) << 8) | (self.params[3] as u16);
-                let max_c = self.fb_width.saturating_sub(1) as u16;
+                let max_c = if self.layout_mode == PanelLayout::Auto {
+                    (QVGA_HEIGHT - 1) as u16
+                } else {
+                    self.fb_width.saturating_sub(1) as u16
+                };
                 self.col_start = s.min(max_c);
                 self.col_end = e.min(max_c).max(self.col_start);
                 self.cur_col = self.col_start;
             }
             0x2B if self.params.len() == 4 => {
-                // RASET: row address set
+                // RASET: row address set (allow up to QVGA bounds in Auto before first LCDC refresh).
                 let s = ((self.params[0] as u16) << 8) | (self.params[1] as u16);
                 let e = ((self.params[2] as u16) << 8) | (self.params[3] as u16);
-                let max_r = self.fb_height.saturating_sub(1) as u16;
+                let max_r = if self.layout_mode == PanelLayout::Auto {
+                    (QVGA_HEIGHT - 1) as u16
+                } else {
+                    self.fb_height.saturating_sub(1) as u16
+                };
                 self.row_start = s.min(max_r);
                 self.row_end = e.min(max_r).max(self.row_start);
                 self.cur_row = self.row_start;
@@ -424,8 +460,8 @@ impl Lcdc {
             return None;
         }
         let size = *self.regs.get(&(base_off + 0x0C)).unwrap_or(&disp_size);
-        let width = (size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
-        let height = ((size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+        let width = (size & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
+        let height = ((size >> 16) & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
         let pitch_raw = *self.regs.get(&(base_off + 0x10)).unwrap_or(&(width as u32)) as usize;
         let pitch = if pitch_raw == 0 { width } else { pitch_raw };
         let pos = *self.regs.get(&(base_off + 0x14)).unwrap_or(&0);
@@ -506,8 +542,8 @@ impl Lcdc {
                         .regs
                         .get(&0xEC)
                         .unwrap_or(&((FB_HEIGHT as u32) << 16 | FB_WIDTH as u32));
-                    let w = (size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
-                    let h = ((size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+                    let w = (size & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
+                    let h = ((size >> 16) & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
                     let pitch_raw =
                         *self.regs.get(&0xF0).unwrap_or(&(w as u32)) as usize;
                     CaptureMode::ToMemory {
@@ -531,8 +567,8 @@ impl Lcdc {
                 .regs
                 .get(&0x04)
                 .unwrap_or(&((FB_HEIGHT as u32) << 16 | FB_WIDTH as u32));
-            let disp_w = (disp_size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
-            let disp_h = ((disp_size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+            let disp_w = (disp_size & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
+            let disp_h = ((disp_size >> 16) & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
             let bg_color = rgb888_to_rgb565(*self.regs.get(&0x10).unwrap_or(&0));
             let img_ctrl = *self.regs.get(&0x20).unwrap_or(&0);
             let osd = [
@@ -544,8 +580,8 @@ impl Lcdc {
                 let base_addr = word_addr.wrapping_shl(2);
                 if (0x0400_0000..0x1440_0000).contains(&base_addr) {
                     let size = *self.regs.get(&0x2C).unwrap_or(&disp_size);
-                    let width = (size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
-                    let height = ((size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+                    let width = (size & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
+                    let height = ((size >> 16) & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
                     let pitch_raw = *self.regs.get(&0x30).unwrap_or(&(width as u32)) as usize;
                     let pitch = if pitch_raw == 0 { width } else { pitch_raw };
                     let pos = *self.regs.get(&0x34).unwrap_or(&0);

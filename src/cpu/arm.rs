@@ -36,7 +36,7 @@ pub fn execute(cpu: &mut Cpu, bus: &mut impl Bus, instr_pc: u32, instr: u32) -> 
         }
         0b100 => exec_block_data_transfer(cpu, bus, instr_pc, instr),
         0b101 => exec_branch(cpu, instr_pc, instr),
-        0b110 => exec_vfp_ldm_stm(cpu, bus, instr_pc, instr),
+        0b110 => crate::cpu::vfp::exec_group_110(cpu, bus, instr_pc, instr),
         _ => exec_group_111(cpu, instr_pc, instr),
     }
 }
@@ -897,39 +897,13 @@ fn exec_group_111(cpu: &mut Cpu, instr_pc: u32, instr: u32) -> (u32, bool) {
         return (3, true);
     }
     if (instr & (1 << 4)) == 0 {
-        // CDP — unsupported.
-        cpu.raise_exception(Exception::Undefined, instr_pc);
-        return (3, true);
+        // CDP — VFPv2 data processing (CP10/CP11).
+        return crate::cpu::vfp::exec_cdp(cpu, instr_pc, instr);
     }
     // MRC / MCR
     let cp_num = (instr >> 8) & 0xF;
-    if cp_num == 10 && ((instr >> 21) & 0x7) == 7 {
-        // VMRS / VMSR (FPEXC, FPSCR, FPSID)
-        let l = (instr & (1 << 20)) != 0;
-        let reg = (instr >> 16) & 0xF;
-        let rd = ((instr >> 12) & 0xF) as usize;
-        if l {
-            let val = match reg {
-                0 => 0x4101_1090, // ARM VFP9-S FPSID
-                1 => cpu.vfp_fpscr,
-                8 => cpu.vfp_fpexc,
-                _ => 0,
-            };
-            if rd == 15 {
-                let updated = (cpu.cpsr.raw() & !Cpsr::NZCV_MASK) | (val & Cpsr::NZCV_MASK);
-                cpu.cpsr = Cpsr(updated);
-            } else {
-                cpu.regs[rd] = val;
-            }
-        } else {
-            let val = cpu.regs[rd];
-            match reg {
-                1 => cpu.vfp_fpscr = val,
-                8 => cpu.vfp_fpexc = val,
-                _ => {}
-            }
-        }
-        return (2, false);
+    if cp_num == 10 || cp_num == 11 {
+        return crate::cpu::vfp::exec_mcr_mrc(cpu, instr_pc, instr);
     }
     if cp_num != 15 {
         cpu.raise_exception(Exception::Undefined, instr_pc);
@@ -961,46 +935,4 @@ fn exec_group_111(cpu: &mut Cpu, instr_pc: u32, instr: u32) -> (u32, bool) {
 #[inline]
 const fn sign_extend_24(val: u32) -> i32 {
     ((val << 8) as i32) >> 8
-}
-
-fn exec_vfp_ldm_stm<B: Bus>(cpu: &mut Cpu, bus: &mut B, instr_pc: u32, instr: u32) -> (u32, bool) {
-    let cp_num = (instr >> 8) & 0xF;
-    if cp_num != 11 {
-        cpu.raise_exception(Exception::Undefined, instr_pc);
-        return (3, true);
-    }
-    let u = (instr & (1 << 23)) != 0;
-    let w = (instr & (1 << 21)) != 0;
-    let l = (instr & (1 << 20)) != 0;
-    let rn = ((instr >> 16) & 0xF) as usize;
-    let vd = ((instr >> 12) & 0xF) as usize;
-    let imm8 = instr & 0xFF;
-    let bytes = imm8 * 4;
-    let base = cpu.regs[rn];
-    let mut addr = if u { base } else { base.wrapping_sub(bytes) };
-    let count = (imm8 / 2) as usize;
-    for i in 0..count {
-        let idx = (vd + i) & 0xF;
-        if l {
-            let lo = bus.read32(addr) as u64;
-            let hi = bus.read32(addr.wrapping_add(4)) as u64;
-            cpu.vfp_d[idx] = lo | (hi << 32);
-        } else {
-            let v = cpu.vfp_d[idx];
-            bus.write32(addr, v as u32);
-            bus.write32(addr.wrapping_add(4), (v >> 32) as u32);
-        }
-        addr = addr.wrapping_add(8);
-    }
-    if (imm8 & 1) != 0 {
-        if l {
-            let _ = bus.read32(addr);
-        } else {
-            bus.write32(addr, 0);
-        }
-    }
-    if w {
-        cpu.regs[rn] = if u { base.wrapping_add(bytes) } else { base.wrapping_sub(bytes) };
-    }
-    (count as u32 + 2, false)
 }

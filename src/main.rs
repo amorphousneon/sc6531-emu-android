@@ -1,6 +1,5 @@
-use sc6531e_emu::config::profiles::ChipVariant;
 use sc6531e_emu::bus::{AccessType, Bus, Sc6531eBus, mem_map};
-use sc6531e_emu::config::{BootMode, Profile, ProfileStore, profiles_path};
+use sc6531e_emu::config::{BootMode, ChipVariant, KeymapProfile, Profile, ProfileStore, profiles_path};
 use sc6531e_emu::cpu::Cpu;
 use sc6531e_emu::ui::{CliBoot, GuiStartup};
 use std::collections::HashMap;
@@ -20,6 +19,7 @@ struct CliArgs {
     dump_fb: Option<PathBuf>,
     verbose: bool,
     chip: Option<ChipVariant>,
+    keymap: Option<String>,
 }
 
 fn parse_hex_u32(s: &str) -> Result<u32, String> {
@@ -41,6 +41,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut dump_fb: Option<PathBuf> = None;
     let mut verbose = false;
     let mut chip: Option<ChipVariant> = None;
+    let mut keymap: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -75,6 +76,10 @@ fn parse_args() -> Result<CliArgs, String> {
                     _ => return Err(format!("unknown --chip value '{c}' (expected e|ba|da)")),
                 });
             }
+            "--keymap" => {
+                let k = args.next().ok_or("missing preset or path after --keymap")?;
+                keymap = Some(k);
+            }
             "--headless" => headless = true,
             "--recon" => {
                 headless = true;
@@ -104,6 +109,7 @@ fn parse_args() -> Result<CliArgs, String> {
                      Desktop GUI (no --bin/--flash): loads ~/.config/sc6531e-emu/profiles.toml\n\
                      CLI overrides: [--bin <path>] [--load-addr 0x14000000] [--entry <hex>]\n\
                      \x20              [--flash <path>] [--sd <path>] [--chip e|ba|da]\n\
+                     \x20              [--keymap <sc6531e|ipro|mixx|path>]\n\
                      Headless:      --headless|--recon [--bin <path>|--flash <path>] --steps <N>\n\
                      \x20              [--stop-pc <hex>] [--dump-fb <out.ppm>] [--verbose]"
                 );
@@ -119,6 +125,9 @@ fn parse_args() -> Result<CliArgs, String> {
             "--headless/--recon requires --bin <path> or --flash <path> (try --help)".to_string(),
         );
     }
+    if let Some(spec) = keymap.as_deref() {
+        KeymapProfile::resolve_spec(spec, chip.unwrap_or(ChipVariant::Sc6531e))?;
+    }
     let default_entry = if bin.is_some() { load_addr } else { mem_map::NOR_BASE };
     Ok(CliArgs {
         bin,
@@ -133,6 +142,7 @@ fn parse_args() -> Result<CliArgs, String> {
         dump_fb,
         verbose,
         chip,
+        keymap,
     })
 }
 
@@ -190,6 +200,9 @@ fn build_gui_startup(args: &CliArgs) -> GuiStartup {
             profile.show_body = saved.show_body;
         }
         profile.chip = args.chip.unwrap_or(ChipVariant::Sc6531e);
+        if args.keymap.is_some() {
+            profile.keymap = args.keymap.clone();
+        }
         apply_sd_override(&mut profile, args.sd.as_ref());
         Some(CliBoot {
             profile,
@@ -202,7 +215,29 @@ fn build_gui_startup(args: &CliArgs) -> GuiStartup {
         if let Some(c) = args.chip {
             profile.chip = c;
         }
+        if args.keymap.is_some() {
+            profile.keymap = args.keymap.clone();
+        }
         apply_sd_override(&mut profile, Some(sd));
+        let entry = match profile.mode {
+            BootMode::Stage1BareMetal => args.load_addr,
+            BootMode::Stage2Mocor => mem_map::NOR_BASE,
+        };
+        Some(CliBoot {
+            profile,
+            load_addr: args.load_addr,
+            entry: Some(entry),
+        })
+    } else if (args.chip.is_some() || args.keymap.is_some())
+        && let Some(saved) = store.active_profile().cloned()
+    {
+        let mut profile = saved;
+        if let Some(c) = args.chip {
+            profile.chip = c;
+        }
+        if args.keymap.is_some() {
+            profile.keymap = args.keymap.clone();
+        }
         let entry = match profile.mode {
             BootMode::Stage1BareMetal => args.load_addr,
             BootMode::Stage2Mocor => mem_map::NOR_BASE,
@@ -243,7 +278,15 @@ fn main() {
     }
 
     let mut bus = Sc6531eBus::new();
-    bus.set_chip(args.chip.unwrap_or(ChipVariant::Sc6531e));
+    let chip = args.chip.unwrap_or(ChipVariant::Sc6531e);
+    bus.set_chip(chip);
+    if let Some(spec) = args.keymap.as_deref() {
+        let km = KeymapProfile::resolve_spec(spec, chip).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(1);
+        });
+        bus.set_keymap(km);
+    }
 
     if let Some(flash_path) = &args.flash {
         let data = fs::read(flash_path).unwrap_or_else(|e| {

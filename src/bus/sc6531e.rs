@@ -1,7 +1,7 @@
 //! SC6531E (itel i2163) system bus with Stage-1 peripherals and deduplicated MMIO tracing.
 
 use crate::bus::{Bus, mem_map};
-use crate::config::ChipVariant;
+use crate::config::{ChipVariant, KeymapProfile, canonical_to_sc_code};
 use crate::periph::adi::PMIC_INTC1_BIT;
 use crate::periph::display::LcdcRefresh;
 use crate::periph::sdio::SdioAction;
@@ -22,6 +22,8 @@ const DEFERRED_TICK_BATCH_CYCLES: u32 = 512;
 
 pub struct Sc6531eBus {
     pub chip: ChipVariant,
+    /// Optional decoupled keymap profile overriding the chip's default matrix.
+    pub keymap: Option<KeymapProfile>,
     pub nor: Vec<u8>,
     pub psram: Vec<u8>,
     pub sram: Vec<u8>,
@@ -95,6 +97,7 @@ impl Sc6531eBus {
     pub fn new() -> Self {
         Self {
             chip: ChipVariant::Sc6531e,
+            keymap: None,
             nor: vec![0xFFu8; mem_map::NOR_SIZE],
             psram: vec![0u8; mem_map::PSRAM_SIZE],
             sram: vec![0u8; mem_map::SRAM_SIZE],
@@ -249,12 +252,41 @@ impl Sc6531eBus {
             .set_irq(PICTURE_INTC1_BIT, self.picture.irq_asserted());
     }
 
-    /// Update a keypad matrix key (remapped for `self.chip`) and immediately
-    /// propagate `INTC0` bit 12.
+    /// Update a keypad matrix key (remapped through `self.keymap` when set,
+    /// otherwise `map_key_for_chip(self.chip, code)`) and immediately propagate
+    /// `INTC0` bit 12.
     pub fn set_key(&mut self, code: u8, is_down: bool) {
-        let hw_code = crate::periph::keypad::map_key_for_chip(self.chip, code);
+        let hw_code = if let Some(km) = &self.keymap {
+            if canonical_to_sc_code(code).is_some() {
+                let Some(mapped) = km.map_canonical_key(code) else {
+                    return;
+                };
+                mapped
+            } else {
+                code
+            }
+        } else {
+            crate::periph::keypad::map_key_for_chip(self.chip, code)
+        };
         self.keypad.set_key(hw_code, is_down);
         self.sync_keypad_irq();
+    }
+
+    /// Update a keypad matrix cell using a raw `(col << 4) | row` hardware byte
+    /// without remapping through `self.keymap` or `self.chip`.
+    pub fn set_raw_key(&mut self, hw_code: u8, is_down: bool) {
+        self.keypad.set_key(hw_code, is_down);
+        self.sync_keypad_irq();
+    }
+
+    /// Apply a custom or preset [`KeymapProfile`] live without resetting the VM.
+    pub fn set_keymap(&mut self, keymap: KeymapProfile) {
+        self.keymap = Some(keymap);
+    }
+
+    /// Revert to the default keymap for `self.chip`.
+    pub fn clear_keymap_override(&mut self) {
+        self.keymap = None;
     }
 
     /// Advance timed peripherals by `cycles` CPU cycles and sync timer IRQs into `INTC0`.
@@ -713,7 +745,7 @@ impl Sc6531eBus {
         let (fb_w, fb_h) = self
             .display
             .gc9106
-            .effective_dims(r.disp_w.max(r.width));
+            .effective_dims_for(r.disp_w, r.disp_h);
         self.display.gc9106.set_dims(fb_w, fb_h);
 
         // Compose into a scratch RGB565 picture of the full display size, starting

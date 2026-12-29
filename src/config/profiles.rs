@@ -46,6 +46,10 @@ pub struct Profile {
     pub show_body: bool,
     #[serde(default)]
     pub chip: ChipVariant,
+    /// Optional keymap preset id (`sc6531e`, `ipro`, `mixx`) or custom file path.
+    /// `None` uses the default preset for `chip`.
+    #[serde(default)]
+    pub keymap: Option<String>,
 }
 
 impl Profile {
@@ -61,6 +65,7 @@ impl Profile {
             realtime_syst: true,
             show_body: true,
             chip: ChipVariant::Sc6531e,
+            keymap: None,
         }
     }
 
@@ -76,6 +81,7 @@ impl Profile {
             realtime_syst: true,
             show_body: true,
             chip: ChipVariant::Sc6531e,
+            keymap: None,
         }
     }
 }

@@ -1933,3 +1933,107 @@ fn picture_decodes_hw_jpeg_422_and_converts_ycbcr_to_rgb565() {
     assert_eq!(bus.picture.convert_count, 1);
     assert_eq!(bus.unhandled_count(), 0);
 }
+
+#[test]
+fn qvga_dynamic_panel_switches_on_disp_size_not_pitch() {
+    let mut bus = Sc6531eBus::new();
+    let fb_src = 0x0410_0000u32;
+
+    // A partial 128x160 refresh with wide pitch (240) must NOT flip to QVGA.
+    bus.write32(0x20D0_0004, (160 << 16) | 128);
+    bus.write32(0x20D0_0020, 0x0000_4251);
+    bus.write32(0x20D0_0024, fb_src >> 2);
+    bus.write32(0x20D0_002C, (160 << 16) | 128);
+    bus.write32(0x20D0_0030, 240);
+    bus.write32(0x20D0_00E0, 0x0000_0034);
+    bus.write32(0x20D0_00E4, 0x6002_0000 >> 2);
+    bus.write32(0x20D0_0000, 1 << 3);
+    assert_eq!(bus.display.gc9106.fb_width, 128);
+    assert_eq!(bus.display.gc9106.fb_height, 160);
+
+    // Pre-programmed QVGA CASET/RASET (0..=239, 0..=319) + 240x320 LCDC refresh flips to 240x320.
+    bus.write16(0x6000_0000, 0x002A);
+    for b in [0u16, 0, 0, 239] {
+        bus.write16(0x6002_0000, b);
+    }
+    bus.write16(0x6000_0000, 0x002B);
+    for b in [0u16, 0, 1, 63] { // 319 = 0x013F
+        bus.write16(0x6002_0000, b);
+    }
+    bus.write16(fb_src + ((319 * 240 + 239) * 2), 0xF800);
+    bus.write32(0x20D0_0004, (320 << 16) | 240);
+    bus.write32(0x20D0_002C, (320 << 16) | 240);
+    bus.write32(0x20D0_0030, 240);
+    bus.write32(0x20D0_0000, 1 << 3);
+    assert_eq!(bus.display.gc9106.fb_width, 240);
+    assert_eq!(bus.display.gc9106.fb_height, 320);
+    assert_eq!(bus.display.gc9106.framebuffer[319 * 240 + 239], 0xF800);
+
+    // Subsequent partial 2x25 refresh stays in 240x320 QVGA mode.
+    bus.write32(0x20D0_0004, (25 << 16) | 2);
+    bus.write32(0x20D0_0000, 1 << 3);
+    assert_eq!(bus.display.gc9106.fb_width, 240);
+    assert_eq!(bus.display.gc9106.fb_height, 320);
+}
+
+#[test]
+fn decoupled_keymap_hot_swap_and_raw_vendor_keys() {
+    use sc6531e_emu::config::KeymapProfile;
+    use sc6531e_emu::periph::keypad::rc;
+
+    let mut bus = Sc6531eBus::new();
+    bus.set_chip(ChipVariant::Sc6531ba);
+    // Sentinel word in PSRAM proves switching keymaps never resets VM memory.
+    bus.write32(0x0400_1234, 0xCAFE_BABE);
+    // Enable slot 0 press+release IRQs.
+    bus.write32(0x8700_0004, (1 << 0) | (1 << 4));
+
+    // Hot-swap to MIXX preset (independent of chip=Sc6531ba).
+    bus.set_keymap(KeymapProfile::preset_mixx());
+    let mixx_cases = [
+        (key_code::CENTER, rc(0, 0)),
+        (key_code::LEFT, rc(0, 1)),
+        (key_code::RIGHT, rc(0, 2)),
+        (key_code::DIGIT_7, rc(0, 3)),
+        (key_code::UP, rc(1, 0)),
+        (key_code::RSOFT, rc(1, 2)),
+        (key_code::DIAL, rc(2, 0)),
+        (key_code::LSOFT, rc(2, 1)),
+        (key_code::DOWN, rc(2, 2)),
+        (key_code::DIGIT_1, rc(3, 3)),
+        (key_code::DIGIT_0, rc(1, 4)),
+        (key_code::STAR, rc(1, 3)),
+        (key_code::HASH, rc(1, 5)),
+    ];
+    for (canonical, expected_hw) in mixx_cases {
+        bus.set_key(canonical, true);
+        assert_eq!((bus.read32(0x8700_002C) & 0xFF) as u8, expected_hw);
+        assert_ne!(bus.intc0.irq_raw & (1 << 12), 0);
+        bus.write32(0x8700_0010, 1 << 0);
+        bus.set_key(canonical, false);
+        bus.write32(0x8700_0010, 1 << 4);
+    }
+
+    // Raw vendor key (0x70 at row 1, col 1 on MIXX).
+    bus.set_raw_key(rc(1, 1), true);
+    assert_eq!((bus.read32(0x8700_002C) & 0xFF) as u8, rc(1, 1));
+    assert_ne!(bus.intc0.irq_raw & (1 << 12), 0);
+    bus.write32(0x8700_0010, 1 << 0);
+    bus.set_raw_key(rc(1, 1), false);
+    bus.write32(0x8700_0010, 1 << 4);
+
+    // Hot-swap to iPro preset without touching RAM.
+    bus.set_keymap(KeymapProfile::preset_ipro());
+    bus.set_key(key_code::RSOFT, true);
+    assert_eq!((bus.read32(0x8700_002C) & 0xFF) as u8, rc(0, 4));
+    bus.write32(0x8700_0010, 1 << 0);
+    bus.set_key(key_code::RSOFT, false);
+    bus.write32(0x8700_0010, 1 << 4);
+    assert_eq!(bus.read32(0x0400_1234), 0xCAFE_BABE);
+
+    // Clear override falls back cleanly to chip default (iPro for BA).
+    bus.clear_keymap_override();
+    bus.set_key(key_code::DIGIT_9, true);
+    assert_eq!((bus.read32(0x8700_002C) & 0xFF) as u8, rc(4, 1));
+    assert_eq!(bus.read32(0x0400_1234), 0xCAFE_BABE);
+}
