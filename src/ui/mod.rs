@@ -12,7 +12,7 @@ pub mod worker;
 
 use crate::bus::Sc6531eBus;
 use crate::config::{
-    BootMode, Profile, ProfileStore, assets_dir, expand_tilde_path, profiles_path,
+    BootMode, ChipVariant, Profile, ProfileStore, assets_dir, expand_tilde_path, profiles_path,
 };
 use crate::cpu::Cpu;
 use crate::periph::{FB_HEIGHT, FB_WIDTH, Keypad, PanelLayout, key_code};
@@ -1468,6 +1468,19 @@ impl EmulatorApp {
                                             "Realtime SYST (wall-clock 1 kHz timer)",
                                         );
                                         ui.checkbox(&mut profile.show_body, "Show phone body");
+                                        ui.horizontal(|ui| {
+                                            ui.label("Chip:");
+                                            ui.radio_value(
+                                                &mut profile.chip,
+                                                ChipVariant::Sc6531e,
+                                                "SC6531E",
+                                            );
+                                            ui.radio_value(
+                                                &mut profile.chip,
+                                                ChipVariant::Sc6531ba,
+                                                "SC6531BA / DA",
+                                            );
+                                        });
                                     });
                                 }
                             });

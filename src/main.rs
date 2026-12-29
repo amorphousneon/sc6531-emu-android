@@ -1,3 +1,4 @@
+use sc6531e_emu::config::profiles::ChipVariant;
 use sc6531e_emu::bus::{AccessType, Bus, Sc6531eBus, mem_map};
 use sc6531e_emu::config::{BootMode, Profile, ProfileStore, profiles_path};
 use sc6531e_emu::cpu::Cpu;
@@ -18,6 +19,7 @@ struct CliArgs {
     stop_pc: Option<u32>,
     dump_fb: Option<PathBuf>,
     verbose: bool,
+    chip: ChipVariant,
 }
 
 fn parse_hex_u32(s: &str) -> Result<u32, String> {
@@ -38,6 +40,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut stop_pc: Option<u32> = None;
     let mut dump_fb: Option<PathBuf> = None;
     let mut verbose = false;
+    let mut chip = ChipVariant::Sc6531e;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -63,6 +66,14 @@ fn parse_args() -> Result<CliArgs, String> {
                 sd = Some(PathBuf::from(
                     args.next().ok_or("missing path after --sd")?,
                 ));
+            }
+            "--chip" => {
+                let c = args.next().ok_or("missing chip after --chip")?;
+                chip = match c.to_ascii_lowercase().as_str() {
+                    "e" | "6531e" | "sc6531e" => ChipVariant::Sc6531e,
+                    "ba" | "da" | "6531ba" | "6531da" | "sc6531ba" | "sc6531da" => ChipVariant::Sc6531ba,
+                    _ => return Err(format!("unknown --chip value '{c}' (expected e|ba|da)")),
+                };
             }
             "--headless" => headless = true,
             "--recon" => {
@@ -121,6 +132,7 @@ fn parse_args() -> Result<CliArgs, String> {
         stop_pc,
         dump_fb,
         verbose,
+        chip,
     })
 }
 
@@ -227,6 +239,7 @@ fn main() {
     }
 
     let mut bus = Sc6531eBus::new();
+    bus.set_chip(args.chip);
 
     if let Some(flash_path) = &args.flash {
         let data = fs::read(flash_path).unwrap_or_else(|e| {
@@ -372,11 +385,11 @@ fn main() {
                 println!("  {op} p15, {op1}, rX, c{crn}, c{crm}, {op2}  last_val=0x{val:08X} (x{cnt})");
             }
             println!("=== Unhandled MMIO ({} unique) ===", bus.unhandled_log.len());
-            for line in bus.unhandled_log.iter().take(40) {
+            for line in bus.unhandled_log.iter().take(200) {
                 println!("  {line}");
             }
-            if bus.unhandled_log.len() > 40 {
-                println!("  ... ({} more omitted)", bus.unhandled_log.len() - 40);
+            if bus.unhandled_log.len() > 200 {
+                println!("  ... ({} more omitted)", bus.unhandled_log.len() - 200);
             }
             println!("=== Exception vector hits ({} unique) ===", exc_hits.len());
             for ((vec, lr), cnt) in &exc_hits {

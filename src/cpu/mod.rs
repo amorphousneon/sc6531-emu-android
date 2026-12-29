@@ -58,6 +58,10 @@ pub struct Cpu {
     spsr: [Cpsr; 5],
     /// CP15 system control coprocessor stub.
     pub cp15: Cp15,
+    /// Minimal VFP9-S state (CP10/CP11) for ThreadX lazy context switching.
+    pub vfp_fpexc: u32,
+    pub vfp_fpscr: u32,
+    pub vfp_d: [u64; 16],
     /// Total executed instruction count.
     pub cycles: u64,
     /// Halted flag (e.g. wait-for-interrupt or fatal trap).
@@ -157,6 +161,9 @@ impl Cpu {
             bank_r13_r14: [[0; 2]; 6],
             spsr: [Cpsr(0); 5],
             cp15: Cp15::new(),
+            vfp_fpexc: 0,
+            vfp_fpscr: 0,
+            vfp_d: [0; 16],
             cycles: 0,
             halted: false,
             cache: None,

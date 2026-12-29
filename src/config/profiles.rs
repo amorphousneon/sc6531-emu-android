@@ -6,6 +6,14 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Chip variant targeted by a profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ChipVariant {
+    #[default]
+    Sc6531e,
+    Sc6531ba,
+}
+
 /// Boot path for a profile.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootMode {
@@ -36,6 +44,8 @@ pub struct Profile {
     pub extra_bins: Vec<(String, PathBuf)>,
     pub realtime_syst: bool,
     pub show_body: bool,
+    #[serde(default)]
+    pub chip: ChipVariant,
 }
 
 impl Profile {
@@ -50,6 +60,7 @@ impl Profile {
             extra_bins: Vec::new(),
             realtime_syst: true,
             show_body: true,
+            chip: ChipVariant::Sc6531e,
         }
     }
 
@@ -64,6 +75,7 @@ impl Profile {
             extra_bins: Vec::new(),
             realtime_syst: true,
             show_body: true,
+            chip: ChipVariant::Sc6531e,
         }
     }
 }
@@ -248,6 +260,26 @@ mod tests {
         let loaded = ProfileStore::load(&path).expect("load");
         assert_eq!(loaded, store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_profile_without_chip_defaults_to_sc6531e() {
+        let store: ProfileStore = toml::from_str(
+            "[[profiles]]\n\
+             name = \"Legacy\"\n\
+             mode = \"Stage2Mocor\"\n\
+             extra_bins = []\n\
+             realtime_syst = true\n\
+             show_body = true\n",
+        )
+        .expect("parse legacy profile");
+        assert_eq!(store.profiles[0].chip, ChipVariant::Sc6531e);
+
+        let mut roundtrip = store;
+        roundtrip.profiles[0].chip = ChipVariant::Sc6531ba;
+        let text = toml::to_string_pretty(&roundtrip).expect("serialize");
+        let parsed: ProfileStore = toml::from_str(&text).expect("parse serialized");
+        assert_eq!(parsed.profiles[0].chip, ChipVariant::Sc6531ba);
     }
 
     #[test]

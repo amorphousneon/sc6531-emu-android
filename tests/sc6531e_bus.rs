@@ -1,6 +1,8 @@
 //! Unit tests for the SC6531E Stage-1 bus and peripherals.
 
 use sc6531e_emu::bus::{Bus, Sc6531eBus, mem_map};
+use sc6531e_emu::config::ChipVariant;
+use sc6531e_emu::periph::dsp::{ACK_ALL, CMD_START};
 use sc6531e_emu::periph::{FB_WIDTH, key_code};
 
 #[test]
@@ -908,6 +910,37 @@ fn dsp_boot_ack_mailbox_and_intc0_irq21() {
 }
 
 #[test]
+fn sc6531ba_dsp_shm_window_at_0x1000_0000() {
+    let mut bus = Sc6531eBus::new();
+    bus.set_chip(ChipVariant::Sc6531ba);
+
+    // 16-bit boot-ack handshake through the SC6531BA DSP window.
+    bus.write16(0x1000_0FE4, 0);
+    assert_eq!(bus.read16(0x1000_0FE4), 0);
+    bus.write16(0x1000_0FE0, 3);
+    assert_eq!(bus.read16(0x1000_0FE4), 1);
+    assert_eq!(bus.read16(0x1000_0002), ACK_ALL);
+
+    // Other widths route to the same shared memory and update DSP IRQ 21.
+    bus.write8(0x1000_0100, 0xA5);
+    assert_eq!(bus.read8(0x1000_0100), 0xA5);
+    bus.write32(0x1000_0000, CMD_START as u32);
+    assert_eq!(bus.read32(0x8B00_0140) & (1 << 2), 1 << 2);
+    assert_ne!(bus.intc0.irq_raw & (1 << 21), 0);
+    assert_eq!(bus.read32(0x1000_0000) & 0xFFFF, CMD_START as u32);
+
+    // SC6531E keeps 0x1000_0000 as NV/NOR alias rather than DSP.
+    let mut e = Sc6531eBus::new();
+    e.write16(0x1000_0FE4, 0);
+    e.write16(0x1000_0FE0, 3);
+    assert_ne!(e.read16(0x1000_0FE4), 1);
+    e.write16(0x3000_0FE4, 0);
+    e.write16(0x3000_0FE0, 3);
+    assert_eq!(e.read16(0x3000_0FE4), 1);
+    assert_ne!(e.read16(0x1000_0FE4), 1);
+}
+
+#[test]
 fn pmic_eic_pbint_mask_trigger_clear_and_intc1_irq36() {
     let mut bus = Sc6531eBus::new();
 
@@ -1099,6 +1132,18 @@ fn aon_apb_power_domain_274_278_handshake() {
     assert_eq!((bus.read32(0x8B00_0278) >> 10) & 0x1F, 7);
     bus.write32(0x8B00_2274, 1 << 25); // CLR alias
     assert_eq!((bus.read32(0x8B00_0278) >> 10) & 0x1F, 0);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn aon_apb_ba_power_domain_274_278_handshake() {
+    let mut bus = Sc6531eBus::new();
+    bus.set_chip(ChipVariant::Sc6531ba);
+    assert_eq!((bus.read32(0x8B00_0278) >> 8) & 0xF, 0);
+    bus.write32(0x8B00_0274, 1 << 16);
+    assert_eq!((bus.read32(0x8B00_0278) >> 8) & 0xF, 0xF);
+    bus.write32(0x8B00_2274, 1 << 16); // CLR alias
+    assert_eq!((bus.read32(0x8B00_0278) >> 8) & 0xF, 0);
     assert_eq!(bus.unhandled_count(), 0);
 }
 
@@ -1523,5 +1568,115 @@ fn keypad_fpmenu_tap_queue_survives_fast_repeats() {
     bus.write32(0x8700_0010, 0x0FFF);
     assert_eq!(bus.read32(0x8700_0008), 0);
     assert_eq!(bus.read32(0x8700_000C), 0);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn picture_ctrl_done_stream_ready_and_busy() {
+    let mut bus = Sc6531eBus::new();
+    // Driver opens the table file with CTRL=0x19 and waits for bit 7 (CTRL_DONE).
+    bus.write32(0x2020_0000, 0x0000_0019);
+    assert_eq!(bus.read32(0x2020_0000) & 0x80, 0x80);
+    assert_eq!(bus.read32(0x2020_0000) & 0xFF, 0x99);
+    // Closing with CTRL=9 keeps DONE readable.
+    bus.write32(0x2020_0000, 0x0000_0009);
+    assert_eq!(bus.read32(0x2020_0000) & 0x80, 0x80);
+
+    // Decoder STREAM_STATE reports STREAM_READY (bit 31); BUSY reads 0.
+    assert_ne!(bus.read32(0x2021_0418) & (1 << 31), 0);
+    assert_eq!(bus.read32(0x2020_0068) & 1, 0);
+
+    // Plain register / symbol RAM storage round-trips.
+    bus.write32(0x2020_000C, 0x00A0_0080);
+    assert_eq!(bus.read32(0x2020_000C), 0x00A0_0080);
+    bus.write32(0x2020_2000, 0x1234_5678);
+    assert_eq!(bus.read32(0x2020_2000), 0x1234_5678);
+
+    // Table upload + quant-table register writes are plain stores.
+    bus.write32(0x2020_0300, 0xABCD_EF01);
+    assert_eq!(bus.read32(0x2020_0300), 0xABCD_EF01);
+
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn picture_band_progress_sel_done_and_decode_ok() {
+    let mut bus = Sc6531eBus::new();
+    // GRID: 2 MCUs per row, 3 rows (6 total); MCU_COUNT / DECODE set as driver does.
+    bus.write32(0x2021_0004, 0x0000_3002);
+    assert_eq!(bus.read32(0x2021_1808), 0, "PROGRESS starts at 0");
+
+    for band in 1..=3u32 {
+        bus.write32(0x2021_180C, 2); // BAND_MCUS: one MCU row
+        bus.write32(0x2021_1818, 1); // BAND_START
+        assert_eq!(
+            bus.read32(0x2021_1808),
+            (band << 16) | 0,
+            "PROGRESS advances one MCU row per band"
+        );
+        bus.write32(0x2021_0800, 1); // DECODE start
+        assert_eq!(bus.read32(0x2021_0800) & (1 << 30), 0, "DECODE_BAD clear");
+    }
+
+    // BAND_SEL sets SEL_DONE (bit 2) once every MCU is decoded.
+    assert_eq!(bus.read32(0x2021_1810) & 4, 4);
+    // Writing a buffer-select value keeps SEL_DONE as a read-side status.
+    bus.write32(0x2021_1810, 1);
+    assert_eq!(bus.read32(0x2021_1810) & 3, 1);
+    assert_eq!(bus.read32(0x2021_1810) & 4, 4);
+
+    // A fresh stream (STREAM_WORDS bit 31) clears PROGRESS and SEL_DONE.
+    bus.write32(0x2021_0404, 0x8000_0000);
+    assert_eq!(bus.read32(0x2021_1808), 0);
+    assert_eq!(bus.read32(0x2021_1810) & 4, 0);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn picture_int_status_enable_clear_drives_intc1_bit6() {
+    let mut bus = Sc6531eBus::new();
+    bus.write32(0x2021_0004, 0x0000_1001); // 1x1 MCU
+    bus.write32(0x2021_180C, 1);
+
+    // Band completion raises INT_BAND (bit 9), but INTC1 stays quiet until enabled.
+    bus.write32(0x2021_1818, 1);
+    assert_ne!(bus.read32(0x2020_0020) & (1 << 9), 0);
+    assert_eq!(bus.intc1.irq_raw & (1 << 6), 0);
+
+    // Enabling the mask on INTC1 (bit 6 = line 38) surfaces the pending interrupt.
+    bus.write32(0x2020_0024, 1 << 9);
+    assert_eq!(bus.read32(0x2020_0024), 1 << 9);
+    assert_ne!(bus.intc1.irq_raw & (1 << 6), 0);
+
+    // INT_CLR is write-1-to-clear and drops the line.
+    bus.write32(0x2020_0028, 1 << 9);
+    assert_eq!(bus.read32(0x2020_0020) & (1 << 9), 0);
+    assert_eq!(bus.intc1.irq_raw & (1 << 6), 0);
+
+    // Disabling INT_EN keeps future raw bits from reaching INTC1.
+    bus.write32(0x2020_0024, 0);
+    bus.write32(0x2021_0404, 0x8000_0000); // new stream clears decoder state
+    bus.write32(0x2021_1818, 1);
+    assert_ne!(bus.read32(0x2020_0020) & (1 << 9), 0);
+    assert_eq!(bus.intc1.irq_raw & (1 << 6), 0);
+    assert_eq!(bus.unhandled_count(), 0);
+}
+
+#[test]
+fn picture_convert_start_clears_bit_raises_irq_and_updates_lines() {
+    let mut bus = Sc6531eBus::new();
+    // Converter enabled (CTRL bit 1), full-frame conversion to 128x160.
+    bus.write32(0x2020_0000, 1 << 1);
+    bus.write32(0x2020_0010, 0x00A0_0080); // OUT_SIZE: height 0xA0 in bits 16..28
+    bus.write32(0x2020_0130, 1); // CONVERT_START
+    assert_eq!(bus.read32(0x2020_0130) & 1, 0, "start bit clears itself");
+    assert_ne!(bus.read32(0x2020_0020) & (1 << 4), 0, "INT_CONVERTED raised");
+    assert_eq!(bus.read32(0x2020_013C) >> 16, 0xA0, "LINES reports written lines");
+
+    // Clear + reset converter via AHB syscon 0x20501040 RESET_CONVERTER (bits 2..1).
+    bus.write32(0x2050_1040, 3 << 1);
+    assert_eq!(bus.read32(0x2020_013C) >> 16, 0);
+    assert_eq!(bus.read32(0x2020_0130), 0);
+    assert_eq!(bus.read32(0x2020_0020) & (1 << 4), 0);
     assert_eq!(bus.unhandled_count(), 0);
 }

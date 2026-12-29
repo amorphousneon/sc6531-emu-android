@@ -140,6 +140,7 @@ pub fn boot_profile(profile: &Profile) -> Result<Machine, String> {
 pub fn boot_request(req: &BootRequest) -> Result<Machine, String> {
     let profile = &req.profile;
     let mut bus = Sc6531eBus::new();
+    bus.set_chip(profile.chip);
     match profile.mode {
         BootMode::Stage1BareMetal => {
             if let Some(flash) = &profile.flash_bin {
@@ -710,6 +711,14 @@ mod tests {
         let m2 = boot_profile(&p2).expect("stage2 boot");
         assert_eq!(m2.cpu.pc(), mem_map::NOR_BASE);
         assert_eq!(&m2.bus.nor[..4], &[0xAAu8, 0x55, 0x12, 0x34]);
+        assert_eq!(m2.bus.chip, crate::config::ChipVariant::Sc6531e);
+        assert_eq!(m2.bus.adi.chip, crate::config::ChipVariant::Sc6531e);
+        p2.chip = crate::config::ChipVariant::Sc6531ba;
+        let m2_ba = boot_profile(&p2).expect("stage2 ba boot");
+        assert_eq!(m2_ba.bus.chip, crate::config::ChipVariant::Sc6531ba);
+        assert_eq!(m2_ba.bus.adi.chip, crate::config::ChipVariant::Sc6531ba);
+        assert_eq!(m1.bus.chip, crate::config::ChipVariant::Sc6531e);
+        assert_eq!(m1.bus.adi.chip, crate::config::ChipVariant::Sc6531e);
 
         // Strictly read-only: files on disk are unchanged.
         assert_eq!(std::fs::read(&sdboot).unwrap(), nop);
