@@ -449,7 +449,9 @@ impl Sc6531eBus {
         match addr {
             0x2000_0000..=0x2000_0FFF => self.smc.write32(addr - mem_map::SMC_BASE, val),
             0x2020_0000..=0x2021_FFFF => {
-                self.picture.write32(addr, val);
+                let mut pic = std::mem::take(&mut self.picture);
+                pic.write32_with_mem(addr, val, self);
+                self.picture = pic;
                 self.sync_picture_irq();
             }
             0x2010_0000..=0x2010_FFFF => {
@@ -976,6 +978,18 @@ impl Sc6531eBus {
             true
         } else {
             false
+        }
+    }
+}
+
+impl crate::periph::picture::PictureMem for Sc6531eBus {
+    fn read_bytes(&mut self, addr: u32, len: usize) -> Vec<u8> {
+        self.read_ram_span(addr, len)
+    }
+
+    fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+        for (i, &b) in data.iter().enumerate() {
+            self.write_ram8(addr.wrapping_add(i as u32), b);
         }
     }
 }

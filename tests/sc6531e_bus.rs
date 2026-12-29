@@ -1823,3 +1823,113 @@ fn picture_convert_start_clears_bit_raises_irq_and_updates_lines() {
     assert_eq!(bus.read32(0x2020_0020) & (1 << 4), 0);
     assert_eq!(bus.unhandled_count(), 0);
 }
+
+#[test]
+fn picture_decodes_hw_jpeg_422_and_converts_ycbcr_to_rgb565() {
+    let mut bus = Sc6531eBus::new();
+    let y_buf = 0x041E_F600u32;
+    let c_buf = 0x041F_4600u32;
+    let scan_buf = 0x041F_9700u32;
+
+    // Minimal 16x8 (1 MCU, kind=3 = 4:2:2: 2 Y blocks + 1 Cb + 1 Cr) solid color:
+    // Y DC = +16 (q=1 -> +16 -> spatial ~128 + 16/8 = 130)
+    // Cb DC = -128 (q=1 -> -128 -> spatial ~128 - 16 = 112)
+    // Cr DC = +256 (q=1 -> +256 -> spatial ~128 + 32 = 160 -> reddish tint)
+    // Using a 1-bit Huffman code (0) for symbol 0 (EOB/diff=0) and 2-bit (10) for symbol 8 (8-bit DC) / 3-bit (110) for symbol 9 (9-bit DC):
+    // Even simpler: use 1-bit (0) = sym 0, 2-bit (10) = sym 1..wait keep canonical JPEG codes (no all-1s):
+    //   len 2: codes 00, 01, 10 -> DC symbols 0, 8, 9 (place 0, 1, 2)
+    //   len 1: code 0 -> AC EOB (sym 0)
+    // Wait: dc_place(2) = min(2,12) = 2, so put DC len=1 code 0 -> sym 0, len=2 code 10 -> sym 5? Let's encode exact solid red:
+    //   Use standard JPEG DC/AC simple canonical tables via Spreadtrum registers:
+    //   DC luma/chroma: len 1 valid=0x8000, last=0 -> sym[dc_place(1)=0] = 0 (diff 0)
+    //                   len 2 valid=0xC000, last=2 -> codes 10 (sym 8) -> place(2)=2 -> diff in [-255..-128] or [128..255]
+    //                   Wait: code_ranges len 1: first=0, last=0 (count 1, sym[0]=0), next first=(0+1)<<1=2 (0b10).
+    //                   len 2: first=2, last=2 (count 1, sym[2]=8).
+    //   AC luma/chroma: len 1: first=0, last=0 (count 1, sym[0]=0x00 EOB).
+    // Set quant table 0 and 1 entry 0 (DC) = 1.
+    bus.write32(0x2020_0300, 1); // QTAB 0[0] = 1
+    bus.write32(0x2020_0380, 1); // QTAB 1[0] = 1
+
+    // SYMBOLS: bits [7:0]=AC luma, [15:8]=AC chroma, [23:16]=DC luma, [31:24]=DC chroma.
+    // dc_place(1)=0 -> sym 0 (diff 0); dc_place(2)=2 -> sym 8 (8-bit diff).
+    bus.write32(0x2020_2000 + 0 * 4, 0x0000_0000);
+    bus.write32(0x2020_2000 + 2 * 4, 0x0808_0000);
+
+    // DC_LENGTHS: luma (hi16) and chroma (lo16) both have len 1 and len 2 (0xC000).
+    bus.write32(0x2021_0884, 0xC000_C000);
+    bus.write32(0x2021_088C + 0 * 4, 0); // DC luma len 1 last = 0
+    bus.write32(0x2021_088C + 1 * 4, 2); // DC luma len 2 last = 2 (0b10)
+    bus.write32(0x2021_08CC + 0 * 4, 0); // DC chroma len 1 last = 0
+    bus.write32(0x2021_08CC + 1 * 4, 2); // DC chroma len 2 last = 2 (0b10)
+
+    // AC_LENGTHS: luma (hi16) and chroma (lo16) both have len 1 only (0x8000).
+    bus.write32(0x2021_0888, 0x8000_8000);
+    bus.write32(0x2021_090C, 0); // AC luma len 1: last=0, place=0
+    bus.write32(0x2021_094C, 0); // AC chroma len 1: last=0, place=0
+
+    // Bitstream for 1 MCU (Y0, Y1, Cb, Cr):
+    //   Y0: DC sym 8 = 10, diff +255 = 11111111, AC EOB = 0  (11 bits)
+    //   Y1: DC sym 0 = 0 (pred stays +255), AC EOB = 0       (2 bits)
+    //   Cb: DC sym 8 = 10, diff -255 = 00000000, AC EOB = 0  (11 bits)
+    //   Cr: DC sym 8 = 10, diff +255 = 11111111, AC EOB = 0  (11 bits)
+    // Total = 35 bits, padded with 1s to 40 bits (5 bytes), + EOI (FF D9):
+    let bits = "1011111111000100000000001011111111011111";
+    let mut stream = Vec::new();
+    for chunk in bits.as_bytes().chunks(8) {
+        let mut b = 0u8;
+        for &ch in chunk {
+            b = (b << 1) | u8::from(ch == b'1');
+        }
+        stream.push(b);
+        if b == 0xFF {
+            stream.push(0x00);
+        }
+    }
+    stream.extend_from_slice(&[0xFF, 0xD9]);
+    while stream.len() % 4 != 0 {
+        stream.push(0);
+    }
+    for (i, &b) in stream.iter().enumerate() {
+        bus.write8(scan_buf + i as u32, b);
+    }
+
+    // Program decoder & run 1 band (16x8, kind=3).
+    bus.write32(0x2020_000C, (8 << 16) | 16); // SIZE = 16x8
+    bus.write32(0x2020_0040, y_buf);
+    bus.write32(0x2020_0044, c_buf);
+    bus.write32(0x2020_0050, scan_buf);
+    bus.write32(0x2020_0024, 0xFFFF); // INT_EN
+    bus.write32(0x2021_0004, (3 << 24) | (1 << 12) | 1); // 1x1 MCU, kind=3 (4:2:2)
+    bus.write32(0x2021_0880, 0x0003_FFFF); // NO_RESTART
+    bus.write32(0x2021_087C, 1); // MCU_COUNT = 1
+    bus.write32(0x2021_180C, 1); // BAND_MCUS = 1
+    bus.write32(0x2021_1810, 1); // BAND_SEL = pair 1
+    bus.write32(0x2021_0400, (1 << 31) | (stream.len() as u32 / 4)); // START (feed bitstream)
+    bus.write32(0x2021_0800, 1); // DECODE = 1
+    bus.write32(0x2021_1818, 1); // BAND_START = 1
+
+    assert_eq!(bus.read32(0x2020_0020) & (1 << 9), 1 << 9, "INT_BAND raised");
+    assert_eq!(bus.read32(0x2021_1810) & 4, 4, "SEL_DONE set");
+    // Expected spatial values: Y=128 + 255/8 = 160, Cb=128 - 255/8 = 96, Cr=128 + 255/8 = 160.
+    let y0 = bus.read8(y_buf);
+    let cb0 = bus.read8(c_buf);
+    let cr0 = bus.read8(c_buf + 1);
+    assert!((158..=162).contains(&y0), "unexpected Y={y0}");
+    assert!((94..=98).contains(&cb0), "unexpected Cb={cb0}");
+    assert!((158..=162).contains(&cr0), "unexpected Cr={cr0}");
+
+    // Now convert YCbCr 4:2:2 -> RGB565 into SCAN (0x041F_9700).
+    bus.write32(0x2020_0000, 1 << 1); // CTRL_CONVERT
+    bus.write32(0x2020_0008, 0x0002); // YCbCr 4:2:2 (0) -> RGB565 (2)
+    bus.write32(0x2020_0010, (8 << 16) | 16); // OUT_SIZE = 16x8
+    bus.write32(0x2020_0130, 1); // CONVERT_START
+
+    let rgb = bus.read16(scan_buf);
+    let r = (rgb >> 11) & 0x1F;
+    let g = (rgb >> 5) & 0x3F;
+    let b = rgb & 0x1F;
+    assert!(r > g / 2 && r > b, "expected warm reddish RGB565, got 0x{rgb:04X} (r={r} g={g} b={b})");
+    assert_eq!(bus.picture.decode_count, 1);
+    assert_eq!(bus.picture.convert_count, 1);
+    assert_eq!(bus.unhandled_count(), 0);
+}
