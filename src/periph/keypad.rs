@@ -68,6 +68,68 @@ pub mod key_code {
     pub const HASH: u8 = rc(4, 1); // 0x23
 }
 
+/// SC6531BA (`ipro_with_nv.bin` table at `0x0006_CA88`, 5×8 `u16` matrix indexed
+/// by `(row << 3) | col`) hardware matrix coordinates.
+pub mod key_code_ba {
+    use super::rc;
+
+    pub const CENTER: u8 = rc(0, 0); // 0x0D (OK)
+    pub const UP: u8 = rc(0, 1); // 0x04
+    pub const LSOFT: u8 = rc(0, 2); // 0x08
+    pub const RSOFT: u8 = rc(0, 4); // 0x09
+
+    pub const DOWN: u8 = rc(1, 0); // 0x05
+    pub const LEFT: u8 = rc(1, 1); // 0x06
+    pub const DIAL: u8 = rc(1, 3); // 0x01 (CALL / SEND)
+    pub const RIGHT: u8 = rc(1, 4); // 0x07
+
+    pub const STAR: u8 = rc(2, 0); // 0x2A
+    pub const DIGIT_7: u8 = rc(2, 1); // 0x37
+    pub const DIGIT_4: u8 = rc(2, 2); // 0x34
+    pub const DIGIT_1: u8 = rc(2, 3); // 0x31
+
+    pub const DIGIT_0: u8 = rc(3, 0); // 0x30
+    pub const DIGIT_8: u8 = rc(3, 1); // 0x38
+    pub const DIGIT_5: u8 = rc(3, 2); // 0x35
+    pub const DIGIT_2: u8 = rc(3, 3); // 0x32
+
+    pub const HASH: u8 = rc(4, 0); // 0x23
+    pub const DIGIT_9: u8 = rc(4, 1); // 0x39
+    pub const DIGIT_6: u8 = rc(4, 2); // 0x36
+    pub const DIGIT_3: u8 = rc(4, 3); // 0x33
+}
+
+/// Map a canonical SC6531E `key_code::*` matrix byte to the target chip's
+/// physical `(col << 4) | row` coordinate.
+pub fn map_key_for_chip(chip: crate::config::ChipVariant, code: u8) -> u8 {
+    match chip {
+        crate::config::ChipVariant::Sc6531e => code,
+        crate::config::ChipVariant::Sc6531ba => match code {
+            key_code::LSOFT => key_code_ba::LSOFT,
+            key_code::RSOFT => key_code_ba::RSOFT,
+            key_code::DIAL => key_code_ba::DIAL,
+            key_code::UP => key_code_ba::UP,
+            key_code::DOWN => key_code_ba::DOWN,
+            key_code::LEFT => key_code_ba::LEFT,
+            key_code::RIGHT => key_code_ba::RIGHT,
+            key_code::CENTER => key_code_ba::CENTER,
+            key_code::DIGIT_0 => key_code_ba::DIGIT_0,
+            key_code::DIGIT_1 => key_code_ba::DIGIT_1,
+            key_code::DIGIT_2 => key_code_ba::DIGIT_2,
+            key_code::DIGIT_3 => key_code_ba::DIGIT_3,
+            key_code::DIGIT_4 => key_code_ba::DIGIT_4,
+            key_code::DIGIT_5 => key_code_ba::DIGIT_5,
+            key_code::DIGIT_6 => key_code_ba::DIGIT_6,
+            key_code::DIGIT_7 => key_code_ba::DIGIT_7,
+            key_code::DIGIT_8 => key_code_ba::DIGIT_8,
+            key_code::DIGIT_9 => key_code_ba::DIGIT_9,
+            key_code::STAR => key_code_ba::STAR,
+            key_code::HASH => key_code_ba::HASH,
+            other => other,
+        },
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Keypad {
     regs: HashMap<u32, u32>,

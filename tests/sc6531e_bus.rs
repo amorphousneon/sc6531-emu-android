@@ -1667,6 +1667,47 @@ fn keypad_fpmenu_tap_queue_survives_fast_repeats() {
 }
 
 #[test]
+fn sc6531ba_keymap_matches_firmware_matrix_table() {
+    use sc6531e_emu::periph::keypad::key_code_ba;
+
+    let mut bus = Sc6531eBus::new();
+    bus.set_chip(ChipVariant::Sc6531ba);
+    // Enable slot 0 press+release IRQs.
+    bus.write32(0x8700_0004, (1 << 0) | (1 << 4));
+
+    let cases = [
+        (key_code::LSOFT, key_code_ba::LSOFT, 0x20u8),   // rc(0, 2) -> 0x08
+        (key_code::RSOFT, key_code_ba::RSOFT, 0x40),     // rc(0, 4) -> 0x09
+        (key_code::DIAL, key_code_ba::DIAL, 0x31),       // rc(1, 3) -> 0x01
+        (key_code::UP, key_code_ba::UP, 0x10),           // rc(0, 1) -> 0x04
+        (key_code::DOWN, key_code_ba::DOWN, 0x01),       // rc(1, 0) -> 0x05
+        (key_code::LEFT, key_code_ba::LEFT, 0x11),       // rc(1, 1) -> 0x06
+        (key_code::RIGHT, key_code_ba::RIGHT, 0x41),     // rc(1, 4) -> 0x07
+        (key_code::CENTER, key_code_ba::CENTER, 0x00),   // rc(0, 0) -> 0x0D
+        (key_code::DIGIT_0, key_code_ba::DIGIT_0, 0x03), // rc(3, 0) -> 0x30
+        (key_code::DIGIT_9, key_code_ba::DIGIT_9, 0x14), // rc(4, 1) -> 0x39
+        (key_code::STAR, key_code_ba::STAR, 0x02),       // rc(2, 0) -> 0x2A
+        (key_code::HASH, key_code_ba::HASH, 0x04),       // rc(4, 0) -> 0x23
+    ];
+    for (canonical, ba_const, expected_byte) in cases {
+        assert_eq!(ba_const, expected_byte);
+        bus.set_key(canonical, true);
+        assert_eq!((bus.read32(0x8700_002C) & 0xFF) as u8, expected_byte);
+        assert_ne!(bus.intc0.irq_raw & (1 << 12), 0);
+        bus.write32(0x8700_0010, 1 << 0);
+        bus.set_key(canonical, false);
+        bus.write32(0x8700_0010, 1 << 4);
+        assert_eq!(bus.intc0.irq_raw & (1 << 12), 0);
+    }
+
+    // SC6531E stays completely unchanged.
+    let mut e = Sc6531eBus::new();
+    e.set_key(key_code::RSOFT, true);
+    assert_eq!((e.read32(0x8700_002C) & 0xFF) as u8, key_code::RSOFT);
+    e.set_key(key_code::RSOFT, false);
+}
+
+#[test]
 fn picture_ctrl_done_stream_ready_and_busy() {
     let mut bus = Sc6531eBus::new();
     // Driver opens the table file with CTRL=0x19 and waits for bit 7 (CTRL_DONE).

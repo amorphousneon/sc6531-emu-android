@@ -249,9 +249,11 @@ impl Sc6531eBus {
             .set_irq(PICTURE_INTC1_BIT, self.picture.irq_asserted());
     }
 
-    /// Update a keypad matrix key and immediately propagate `INTC0` bit 12.
+    /// Update a keypad matrix key (remapped for `self.chip`) and immediately
+    /// propagate `INTC0` bit 12.
     pub fn set_key(&mut self, code: u8, is_down: bool) {
-        self.keypad.set_key(code, is_down);
+        let hw_code = crate::periph::keypad::map_key_for_chip(self.chip, code);
+        self.keypad.set_key(hw_code, is_down);
         self.sync_keypad_irq();
     }
 
