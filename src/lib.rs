@@ -4,4 +4,6 @@ pub mod bus;
 pub mod config;
 pub mod cpu;
 pub mod periph;
+pub mod runtime;
+#[cfg(feature = "desktop")]
 pub mod ui;

@@ -1,3 +1,9 @@
 /target
 *.ppm
 *.png
+
+# Android build artifacts
+android/target/
+android-app/build/
+android-app/app/build/
+android-app/.gradle/

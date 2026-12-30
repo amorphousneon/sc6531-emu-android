@@ -1,0 +1,22 @@
+[package]
+name = "sc6531-android"
+version = "0.1.0"
+edition = "2024"
+description = "Android JNI cdylib bridge for sc6531e-emu (headless core, zero GUI deps)"
+license = "AGPL-3.0-only"
+
+[lib]
+name = "sc6531_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sc6531e-emu = { path = "..", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+toml = "0.8.23"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

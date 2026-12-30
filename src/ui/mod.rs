@@ -36,99 +36,7 @@ use worker::{
 
 const SLOW_MENU_COOLDOWN: Duration = Duration::from_millis(180);
 
-/// Logical D-pad directions before orientation remapping.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum DpadDir {
-    Up,
-    Down,
-    Left,
-    Right,
-}
-
-/// Display & D-pad rotation mode.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Orientation {
-    Deg0,
-    Deg90Cw,
-    Deg180,
-    Deg270Cw,
-}
-
-impl Orientation {
-    pub const fn quarters(self) -> u8 {
-        match self {
-            Self::Deg0 => 0,
-            Self::Deg90Cw => 1,
-            Self::Deg180 => 2,
-            Self::Deg270Cw => 3,
-        }
-    }
-
-    pub const fn from_quarters(q: u8) -> Self {
-        match q & 3 {
-            0 => Self::Deg0,
-            1 => Self::Deg90Cw,
-            2 => Self::Deg180,
-            _ => Self::Deg270Cw,
-        }
-    }
-
-    /// Compose two rotations (quarter-turns mod 4).
-    pub const fn compose(self, other: Self) -> Self {
-        Self::from_quarters(self.quarters() + other.quarters())
-    }
-
-    pub const fn next(self) -> Self {
-        Self::from_quarters(self.quarters() + 1)
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Deg0 => "0°",
-            Self::Deg90Cw => "90° CW",
-            Self::Deg180 => "180°",
-            Self::Deg270Cw => "90° CCW",
-        }
-    }
-
-    /// Output `(width, height)` in pixels after rotation for a given source `(src_w, src_h)`.
-    pub const fn dims_for(self, src_w: usize, src_h: usize) -> (usize, usize) {
-        match self {
-            Self::Deg0 | Self::Deg180 => (src_w, src_h),
-            Self::Deg90Cw | Self::Deg270Cw => (src_h, src_w),
-        }
-    }
-
-    /// Output `(width, height)` in pixels after rotation for default `128×160`.
-    pub const fn dims(self) -> (usize, usize) {
-        self.dims_for(FB_WIDTH, FB_HEIGHT)
-    }
-
-    /// Remap a host arrow-key direction to the matching itel i2163 matrix code.
-    pub const fn remap_dpad(self, dir: DpadDir) -> u8 {
-        match (self, dir) {
-            (Self::Deg0, DpadDir::Up) => key_code::UP,
-            (Self::Deg0, DpadDir::Down) => key_code::DOWN,
-            (Self::Deg0, DpadDir::Left) => key_code::LEFT,
-            (Self::Deg0, DpadDir::Right) => key_code::RIGHT,
-
-            (Self::Deg90Cw, DpadDir::Up) => key_code::LEFT,
-            (Self::Deg90Cw, DpadDir::Right) => key_code::UP,
-            (Self::Deg90Cw, DpadDir::Down) => key_code::RIGHT,
-            (Self::Deg90Cw, DpadDir::Left) => key_code::DOWN,
-
-            (Self::Deg180, DpadDir::Up) => key_code::DOWN,
-            (Self::Deg180, DpadDir::Down) => key_code::UP,
-            (Self::Deg180, DpadDir::Left) => key_code::RIGHT,
-            (Self::Deg180, DpadDir::Right) => key_code::LEFT,
-
-            (Self::Deg270Cw, DpadDir::Up) => key_code::RIGHT,
-            (Self::Deg270Cw, DpadDir::Right) => key_code::DOWN,
-            (Self::Deg270Cw, DpadDir::Down) => key_code::LEFT,
-            (Self::Deg270Cw, DpadDir::Left) => key_code::UP,
-        }
-    }
-}
+pub use crate::runtime::{DpadDir, Orientation, auto_dpad_rotation};
 
 /// Rotate a `src_w × src_h` RGBA8888 buffer into `dst`, returning `(out_w, out_h)`.
 pub fn rotate_rgba_dims(
@@ -210,22 +118,6 @@ impl KeyRotation {
             Self::Auto => "Auto",
             Self::Fixed(o) => o.label(),
         }
-    }
-}
-
-/// Determine the automatic D-pad rotation for the active panel geometry & `MADCTL`.
-///
-/// - Portrait (`fb_w <= fb_h`): `0°`.
-/// - Landscape (`fb_w > fb_h`):
-///   - `MADCTL` `MV|MY` (`0xA0`, without `MX`, i.e. `fpdoom --rotate 1`): `90° CW`.
-///   - Default / `MADCTL` `MV|MX` (`0x60`, i.e. `fpdoom --rotate 3`): `90° CCW`.
-pub const fn auto_dpad_rotation(fb_w: usize, fb_h: usize, madctl: u8) -> Orientation {
-    if fb_w <= fb_h {
-        Orientation::Deg0
-    } else if (madctl & 0xE0) == 0xA0 {
-        Orientation::Deg90Cw
-    } else {
-        Orientation::Deg270Cw
     }
 }
 
@@ -2700,22 +2592,8 @@ fn resolve_active_keymap(
     let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
         return (KeymapProfile::default_for_chip(chip), None);
     };
-    if let Some(preset) = KeymapProfile::by_preset_name(spec) {
-        return (preset, None);
-    }
-    let expanded = expand_tilde_path(Path::new(spec));
-    if expanded.is_file()
-        && let Ok(km) = KeymapProfile::load_from_file(&expanded)
-    {
-        return (km, Some(expanded));
-    }
-    let in_dir = crate::config::keymaps_dir().join(spec);
-    if in_dir.is_file()
-        && let Ok(km) = KeymapProfile::load_from_file(&in_dir)
-    {
-        return (km, Some(in_dir));
-    }
-    (KeymapProfile::default_for_chip(chip), None)
+    KeymapProfile::resolve_spec_with_path(spec, chip)
+        .unwrap_or_else(|_| (KeymapProfile::default_for_chip(chip), None))
 }
 
 /// Merge held virtual buttons with same-frame complete clicks.
