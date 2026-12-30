@@ -1,19 +1,20 @@
 package com.sc6531emu
 
 import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.delay
 import java.io.File
 import java.nio.ByteBuffer
@@ -24,27 +25,28 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+        )
         repo = ProfileRepository(this)
         nativeHandle = NativeCore.nativeCreate()
 
         val builtInPresets = KeymapData.parsePresetList(NativeCore.nativeGetBuiltInPresetsJson())
         val (savedActive, savedProfiles) = repo.load()
+        val savedSplitRatio = repo.loadSplitRatio()
 
         // Reusable direct ByteBuffer sized for max QVGA 240×320 ARGB_8888 (307,200 bytes).
         val pixelBuffer = ByteBuffer.allocateDirect(240 * 320 * 4)
         val stats = LongArray(NativeCore.STAT_COUNT)
 
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = Color(0xFF3B82F6),
-                    background = Color(0xFF101318),
-                    surface = Color(0xFF171A20),
-                )
-            ) {
+            Sc6531EmuTheme {
                 var profiles by remember { mutableStateOf(savedProfiles) }
                 var activeIndex by remember { mutableIntStateOf(savedActive) }
-                var showSheet by remember { mutableStateOf(savedProfiles[savedActive].flashPath == null) }
+                var showMenu by remember { mutableStateOf(savedProfiles[savedActive].flashPath == null) }
+                var wasRunningBeforeMenu by remember { mutableStateOf(false) }
+                var splitRatio by remember { mutableFloatStateOf(savedSplitRatio) }
                 var bitmap by remember { mutableStateOf<Bitmap?>(null) }
                 var lastPixelSeq by remember { mutableLongStateOf(-1L) }
                 var frameTick by remember { mutableLongStateOf(0L) }
@@ -59,6 +61,23 @@ class MainActivity : ComponentActivity() {
                 var uiState by remember {
                     val p = savedProfiles[savedActive]
                     mutableStateOf(EmulatorUiState(profileName = p.name, chip = p.chip))
+                }
+
+                fun openMenu() {
+                    wasRunningBeforeMenu = uiState.booted && !uiState.paused
+                    NativeCore.nativeReleaseAllKeys(nativeHandle)
+                    if (uiState.booted) {
+                        NativeCore.nativeSetPaused(nativeHandle, true)
+                    }
+                    showMenu = true
+                }
+
+                fun closeMenu(resumeIfWasRunning: Boolean = true) {
+                    showMenu = false
+                    if (resumeIfWasRunning && wasRunningBeforeMenu && uiState.booted) {
+                        NativeCore.nativeSetPaused(nativeHandle, false)
+                    }
+                    wasRunningBeforeMenu = false
                 }
 
                 fun bootProfile(p: EmuProfile) {
@@ -83,6 +102,7 @@ class MainActivity : ComponentActivity() {
                     if (ok) {
                         jniError = null
                         lastPixelSeq = -1L
+                        wasRunningBeforeMenu = false
                         KeymapData.fromJson(NativeCore.nativeResolveKeymapJson(spec, p.chip))?.let {
                             activeKeymap = it
                         }
@@ -142,48 +162,13 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                EmulatorScreen(
-                    state = uiState,
-                    bitmap = bitmap,
-                    frameTick = frameTick,
-                    keymap = activeKeymap,
-                    onOpenSettings = { showSheet = true },
-                    onTogglePause = { NativeCore.nativeSetPaused(nativeHandle, !uiState.paused) },
-                    onReset = { NativeCore.nativeReset(nativeHandle) },
-                    onCycleRotate = {
-                        NativeCore.nativeReleaseAllKeys(nativeHandle)
-                        uiState = uiState.copy(screenQuarterTurns = (uiState.screenQuarterTurns + 1) and 3)
-                    },
-                    onCycleLayout = {
-                        val next = (uiState.layoutMode + 1) % 3
-                        NativeCore.nativeSetPanelLayout(nativeHandle, next)
-                        uiState = uiState.copy(layoutMode = next)
-                    },
-                    onCycleDpadRot = {
-                        NativeCore.nativeReleaseAllKeys(nativeHandle)
-                        val next = when (val cur = uiState.dpadOverrideQuarters) {
-                            null -> 0
-                            3 -> null
-                            else -> cur + 1
-                        }
-                        uiState = uiState.copy(dpadOverrideQuarters = next)
-                    },
-                    onToggleHaptics = {
-                        uiState = uiState.copy(hapticsEnabled = !uiState.hapticsEnabled)
-                    },
-                    onRawKey = { hwCode, pressed ->
-                        NativeCore.nativeSetRawKey(nativeHandle, hwCode, pressed)
-                    },
-                    onReleaseAll = {
-                        NativeCore.nativeReleaseAllKeys(nativeHandle)
-                    },
-                )
-
-                if (showSheet) {
-                    ProfilesSheet(
+                if (showMenu) {
+                    MenuScreen(
                         profiles = profiles,
                         activeIndex = activeIndex,
                         builtInKeymaps = builtInPresets,
+                        activeKeymap = activeKeymap,
+                        repo = repo,
                         onSelectProfile = { idx ->
                             activeIndex = idx
                             repo.save(activeIndex, profiles)
@@ -215,8 +200,53 @@ class MainActivity : ComponentActivity() {
                                 err
                             }
                         },
-                        onBootActive = { bootProfile(profiles[activeIndex]) },
-                        onDismiss = { showSheet = false },
+                        onBootActive = {
+                            bootProfile(profiles[activeIndex])
+                        },
+                        onClose = { closeMenu(resumeIfWasRunning = true) },
+                    )
+                } else {
+                    EmulatorScreen(
+                        state = uiState,
+                        bitmap = bitmap,
+                        frameTick = frameTick,
+                        keymap = activeKeymap,
+                        splitRatio = splitRatio,
+                        onSplitRatioChange = { splitRatio = it },
+                        onSplitRatioCommit = {
+                            splitRatio = it
+                            repo.saveSplitRatio(it)
+                        },
+                        onOpenSettings = { openMenu() },
+                        onTogglePause = { NativeCore.nativeSetPaused(nativeHandle, !uiState.paused) },
+                        onReset = { NativeCore.nativeReset(nativeHandle) },
+                        onCycleRotate = {
+                            NativeCore.nativeReleaseAllKeys(nativeHandle)
+                            uiState = uiState.copy(screenQuarterTurns = (uiState.screenQuarterTurns + 1) and 3)
+                        },
+                        onCycleLayout = {
+                            val next = (uiState.layoutMode + 1) % 3
+                            NativeCore.nativeSetPanelLayout(nativeHandle, next)
+                            uiState = uiState.copy(layoutMode = next)
+                        },
+                        onCycleDpadRot = {
+                            NativeCore.nativeReleaseAllKeys(nativeHandle)
+                            val next = when (val cur = uiState.dpadOverrideQuarters) {
+                                null -> 0
+                                3 -> null
+                                else -> cur + 1
+                            }
+                            uiState = uiState.copy(dpadOverrideQuarters = next)
+                        },
+                        onToggleHaptics = {
+                            uiState = uiState.copy(hapticsEnabled = !uiState.hapticsEnabled)
+                        },
+                        onRawKey = { hwCode, pressed ->
+                            NativeCore.nativeSetRawKey(nativeHandle, hwCode, pressed)
+                        },
+                        onReleaseAll = {
+                            NativeCore.nativeReleaseAllKeys(nativeHandle)
+                        },
                     )
                 }
             }

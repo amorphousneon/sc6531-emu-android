@@ -5,35 +5,50 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,7 +56,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -78,6 +95,9 @@ fun EmulatorScreen(
     bitmap: Bitmap?,
     frameTick: Long,
     keymap: KeymapData,
+    splitRatio: Float,
+    onSplitRatioChange: (Float) -> Unit,
+    onSplitRatioCommit: (Float) -> Unit,
     onOpenSettings: () -> Unit,
     onTogglePause: () -> Unit,
     onReset: () -> Unit,
@@ -88,14 +108,15 @@ fun EmulatorScreen(
     onRawKey: (Int, Boolean) -> Unit,
     onReleaseAll: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     Surface(
         modifier = Modifier.fillMaxSize(),
-        color = Color(0xFF101318),
+        color = cs.background,
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Compact top bar with controls and profile/chip badge.
+            // Compact edge-to-edge top bar (with status bar + cutout padding).
             TopControlBar(
                 state = state,
                 onOpenSettings = onOpenSettings,
@@ -113,14 +134,14 @@ fun EmulatorScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 4.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF3B1E20))
-                        .border(1.dp, Color(0xFFDC4C46), RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(cs.errorContainer)
+                        .border(1.dp, cs.error.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                 ) {
                     Text(
                         text = state.error,
-                        color = Color(0xFFF6B6B1),
+                        color = cs.onErrorContainer,
                         fontSize = 12.sp,
                     )
                 }
@@ -130,17 +151,27 @@ fun EmulatorScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
                         .padding(10.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
+                    Column(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight(),
-                        contentAlignment = Alignment.Center,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        LcdDisplay(bitmap, frameTick, state.screenQuarterTurns, state.fbWidth, state.fbHeight)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LcdDisplay(bitmap, frameTick, state.screenQuarterTurns, state.fbWidth, state.fbHeight)
+                        }
+                        TelemetryStrip(state)
                     }
                     MultiTouchKeypad(
                         keymap = keymap,
@@ -153,30 +184,106 @@ fun EmulatorScreen(
                     )
                 }
             } else {
-                Column(
+                // Portrait negotiated split between LCD (+ telemetry) and MultiTouchKeypad.
+                val density = LocalDensity.current
+                val handleHeight = 22.dp
+                val telemetryHeight = 30.dp
+                val latestRatio by rememberUpdatedState(splitRatio)
+                val latestOnChange by rememberUpdatedState(onSplitRatioChange)
+                val latestOnCommit by rememberUpdatedState(onSplitRatioCommit)
+                var isDraggingDivider by remember { mutableStateOf(false) }
+
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        contentAlignment = Alignment.Center,
+                    val totalHeight = maxHeight
+                    val available = (totalHeight - handleHeight - telemetryHeight - 8.dp).coerceAtLeast(240.dp)
+                    val minLcdFrac = (130.dp.value / available.value).coerceIn(0.20f, 0.36f)
+                    val maxLcdFrac = (1f - (250.dp.value / available.value)).coerceIn(0.42f, 0.68f)
+                    val safeRatio = splitRatio.coerceIn(minLcdFrac, maxLcdFrac.coerceAtLeast(minLcdFrac))
+
+                    val lcdHeight = available * safeRatio
+                    val keypadHeight = (available - lcdHeight).coerceAtLeast(220.dp)
+                    val availablePx = with(density) { available.toPx() }.coerceAtLeast(1f)
+
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        LcdDisplay(bitmap, frameTick, state.screenQuarterTurns, state.fbWidth, state.fbHeight)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(lcdHeight)
+                                .padding(top = 4.dp, bottom = 2.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LcdDisplay(bitmap, frameTick, state.screenQuarterTurns, state.fbWidth, state.fbHeight)
+                        }
+
+                        TelemetryStrip(
+                            state = state,
+                            modifier = Modifier.height(telemetryHeight),
+                        )
+
+                        // Draggable split handle divider.
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(handleHeight)
+                                .pointerInput(availablePx, minLcdFrac, maxLcdFrac) {
+                                    var dragRatio = latestRatio
+                                    detectVerticalDragGestures(
+                                        onDragStart = {
+                                            isDraggingDivider = true
+                                            dragRatio = latestRatio
+                                        },
+                                        onDragEnd = {
+                                            isDraggingDivider = false
+                                            latestOnCommit(dragRatio)
+                                        },
+                                        onDragCancel = {
+                                            isDraggingDivider = false
+                                            latestOnCommit(dragRatio)
+                                        },
+                                        onVerticalDrag = { change, dragAmount ->
+                                            change.consume()
+                                            dragRatio = (dragRatio + dragAmount / availablePx)
+                                                .coerceIn(minLcdFrac, maxLcdFrac.coerceAtLeast(minLcdFrac))
+                                            latestOnChange(dragRatio)
+                                        },
+                                    )
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(if (isDraggingDivider) 64.dp else 44.dp)
+                                    .height(if (isDraggingDivider) 5.dp else 4.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isDraggingDivider) cs.primary
+                                        else cs.outlineVariant.copy(alpha = 0.95f)
+                                    ),
+                            )
+                        }
+
+                        MultiTouchKeypad(
+                            keymap = keymap,
+                            dpadQuarterTurns = state.effectiveDpadQuarters,
+                            hapticsEnabled = state.hapticsEnabled,
+                            compactLandscape = false,
+                            onRawKey = onRawKey,
+                            onReleaseAll = onReleaseAll,
+                            allocatedHeight = keypadHeight,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(keypadHeight),
+                        )
                     }
-                    TelemetryStrip(state)
-                    MultiTouchKeypad(
-                        keymap = keymap,
-                        dpadQuarterTurns = state.effectiveDpadQuarters,
-                        hapticsEnabled = state.hapticsEnabled,
-                        compactLandscape = false,
-                        onRawKey = onRawKey,
-                        onReleaseAll = onReleaseAll,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
             }
         }
@@ -194,6 +301,7 @@ private fun TopControlBar(
     onCycleDpadRot: () -> Unit,
     onToggleHaptics: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     val chipLabel = if (state.chip == NativeCore.CHIP_SC6531BA) "6531BA" else "6531E"
     val layoutLabel = when (state.layoutMode) {
         NativeCore.LAYOUT_128X160 -> "128×160"
@@ -211,34 +319,39 @@ private fun TopControlBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color(0xFF171A20))
-            .border(1.dp, Color(0xFF262C36)),
+            .background(cs.surface)
+            .statusBarsPadding()
+            .displayCutoutPadding()
+            .border(width = 0.5.dp, color = cs.outlineVariant),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 4.dp),
+                .padding(horizontal = 6.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onOpenSettings) {
-                Icon(Icons.Default.Menu, contentDescription = "Profiles & Settings", tint = Color(0xFFE6E9EF))
+                Icon(Icons.Default.Menu, contentDescription = "Menu", tint = cs.onSurface)
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = state.profileName,
-                    color = Color(0xFFE6E9EF),
+                    color = cs.onSurface,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                 )
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     Box(
                         modifier = Modifier
                             .size(7.dp)
                             .clip(CircleShape)
                             .background(
                                 when {
-                                    state.error != null -> Color(0xFFDC4C46)
+                                    state.error != null -> cs.error
                                     state.paused || !state.booted -> Color(0xFFEAB308)
                                     else -> Color(0xFF22C55E)
                                 }
@@ -246,7 +359,7 @@ private fun TopControlBar(
                     )
                     Text(
                         text = "$chipLabel · ${if (state.paused) "Paused" else if (state.booted) "Running" else "Idle"}",
-                        color = Color(0xFF8E98A8),
+                        color = cs.onSurfaceVariant,
                         fontSize = 11.sp,
                     )
                 }
@@ -255,30 +368,34 @@ private fun TopControlBar(
                 Icon(
                     imageVector = if (state.paused) Icons.Default.PlayArrow else Icons.Default.Pause,
                     contentDescription = if (state.paused) "Resume" else "Pause",
-                    tint = Color(0xFFE6E9EF),
+                    tint = cs.onSurface,
                 )
             }
             IconButton(onClick = onReset) {
-                Icon(Icons.Default.Refresh, contentDescription = "Reset", tint = Color(0xFFE6E9EF))
+                Icon(Icons.Default.Refresh, contentDescription = "Reset", tint = cs.onSurface)
             }
             IconButton(onClick = onCycleRotate) {
-                Icon(Icons.Default.RotateRight, contentDescription = "Rotate LCD", tint = Color(0xFFE6E9EF))
+                Icon(
+                    Icons.AutoMirrored.Filled.RotateRight,
+                    contentDescription = "Rotate LCD",
+                    tint = cs.onSurface,
+                )
             }
         }
 
-        // Scrollable compact toggle pills (Layout, D-Pad rotation, Haptics).
+        // Scrollable compact toggle pills (Layout, D-Pad rotation, Rotate, Haptics).
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 4.dp),
+                .padding(horizontal = 12.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             val chipColors = FilterChipDefaults.filterChipColors(
-                containerColor = Color(0xFF1F242D),
-                selectedContainerColor = Color(0xFF254B88),
-                labelColor = Color(0xFFC9D0DC),
-                selectedLabelColor = Color.White,
+                containerColor = cs.surfaceVariant,
+                selectedContainerColor = cs.primaryContainer,
+                labelColor = cs.onSurfaceVariant,
+                selectedLabelColor = cs.onPrimaryContainer,
             )
             FilterChip(
                 selected = state.layoutMode != NativeCore.LAYOUT_AUTO,
@@ -316,6 +433,7 @@ private fun LcdDisplay(
     fbWidth: Int,
     fbHeight: Int,
 ) {
+    val cs = MaterialTheme.colorScheme
     val rotated = (quarterTurns and 1) != 0
     val aspect = if (rotated) {
         fbHeight.toFloat() / fbWidth.coerceAtLeast(1).toFloat()
@@ -326,9 +444,9 @@ private fun LcdDisplay(
     Box(
         modifier = Modifier
             .aspectRatio(aspect.coerceIn(0.4f, 2.5f))
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
             .background(Color.Black)
-            .border(2.dp, Color(0xFF2A303B), RoundedCornerShape(10.dp))
+            .border(2.dp, cs.outlineVariant, RoundedCornerShape(12.dp))
             .padding(2.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -356,7 +474,7 @@ private fun LcdDisplay(
         } else {
             Text(
                 text = "Tap menu to select flash.bin",
-                color = Color(0xFF8E98A8),
+                color = cs.onSurfaceVariant,
                 fontSize = 12.sp,
             )
         }
@@ -364,26 +482,31 @@ private fun LcdDisplay(
 }
 
 @Composable
-private fun TelemetryStrip(state: EmulatorUiState) {
+private fun TelemetryStrip(
+    state: EmulatorUiState,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xFF15181F))
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .background(cs.surfaceContainerLow)
+            .border(0.5.dp, cs.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+            .padding(horizontal = 12.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = "${"%.1f".format(state.mips)} MIPS  ·  ${"%.0f".format(state.fps)} FPS",
-            color = Color(0xFF9AA5B6),
+            color = cs.onSurfaceVariant,
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
         )
         Spacer(Modifier.width(8.dp))
         Text(
             text = "PC 0x${state.pc.toString(16).uppercase().padStart(8, '0')}  ·  KEY 0x${state.activeKeyByte.toString(16).uppercase().padStart(2, '0')}",
-            color = Color(0xFF7D8798),
+            color = cs.onSurfaceVariant.copy(alpha = 0.85f),
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
         )

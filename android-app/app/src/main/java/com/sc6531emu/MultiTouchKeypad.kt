@@ -1,5 +1,7 @@
 package com.sc6531emu
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -25,23 +28,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
-private object ScCodes {
+object ScCodes {
     const val CALL = 0x01
     const val UP = 0x04
     const val DOWN = 0x05
@@ -64,13 +73,14 @@ private object ScCodes {
     const val DIGIT_9 = 0x39
 }
 
+private enum class KeyCapStyle { NORMAL, SOFT, OK, CALL, END }
+
 private data class KeypadButtonSpec(
     val id: String,
     val label: String,
     val subLabel: String? = null,
     val hwCode: Int,
-    val accent: Color = Color(0xFF232833),
-    val textColor: Color = Color(0xFFE6E9EF),
+    val style: KeyCapStyle = KeyCapStyle.NORMAL,
 )
 
 private fun rotateDpadSc(quarterTurns: Int, sc: Int): Int {
@@ -82,12 +92,22 @@ private fun rotateDpadSc(quarterTurns: Int, sc: Int): Int {
     return ring[(idx + 4 - q) % 4]
 }
 
+// Subtle unmistakable hardware tints for CALL (green) and END (crimson) regardless of Material You palette.
+private val CallTint = Color(0xFF1F4D37)
+private val CallText = Color(0xFF98F2BF)
+private val CallBorder = Color(0xFF337355)
+
+private val EndTint = Color(0xFF532429)
+private val EndText = Color(0xFFF9B8B4)
+private val EndBorder = Color(0xFF833B42)
+
 /**
- * Chunky, true multi-touch keypad driven by a SINGLE [pointerInput] modifier over the
+ * Tactile, true multi-touch keypad driven by a SINGLE [pointerInput] modifier over the
  * entire keypad container (no per-button `clickable`). Supports:
  * - Simultaneous multi-finger holds (e.g., D-pad + Fire/OK/Softkey)
  * - Sliding a thumb across keys (releases old `hwCode`, presses new `hwCode`)
  * - Full latch release on `ACTION_CANCEL`, `ON_PAUSE`/`ON_STOP`, or disposal
+ * - Dynamic Material You colors + proportional height/font scaling from split ratio
  */
 @Composable
 fun MultiTouchKeypad(
@@ -98,7 +118,9 @@ fun MultiTouchKeypad(
     onRawKey: (hwCode: Int, pressed: Boolean) -> Unit,
     onReleaseAll: () -> Unit,
     modifier: Modifier = Modifier,
+    allocatedHeight: Dp? = null,
 ) {
+    val cs = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -137,25 +159,54 @@ fun MultiTouchKeypad(
     fun hwFor(sc: Int): Int? = keymap.hwCodeForSc(sc)
     fun hwDpad(sc: Int): Int? = keymap.hwCodeForSc(rotateDpadSc(dpadQuarterTurns, sc))
 
-    val gap = if (compactLandscape) 7.dp else 10.dp
-    val softH = if (compactLandscape) 48.dp else 54.dp
-    val dpadH = if (compactLandscape) 50.dp else 58.dp
-    val numH = if (compactLandscape) 48.dp else 54.dp
+    // Scale row heights, gaps, and typography proportionally when portrait split allocates height.
+    val basePadV = if (compactLandscape) 8.dp else 12.dp
+    val basePadH = if (compactLandscape) 9.dp else 12.dp
+    val baseGap = if (compactLandscape) 6.dp else 8.dp
+    val scale = if (allocatedHeight != null) {
+        // Default portrait total height ≈ 435dp.
+        ((allocatedHeight.value - 24f) / 412f).coerceIn(0.62f, 1.48f)
+    } else {
+        1f
+    }
 
-    val lsoft = hwFor(ScCodes.LSOFT)?.let { KeypadButtonSpec("ls", "MENU", "LSOFT", it, Color(0xFF263042)) }
-    val rsoft = hwFor(ScCodes.RSOFT)?.let { KeypadButtonSpec("rs", "BACK", "RSOFT", it, Color(0xFF263042)) }
-    val call = hwFor(ScCodes.CALL)?.let { KeypadButtonSpec("call", "CALL", null, it, Color(0xFF1D4331), Color(0xFF8EF0B5)) }
-    val power = KeypadButtonSpec("end", "END", "PWR", NativeCore.KEY_POWER, Color(0xFF472326), Color(0xFFF6B6B1))
+    val gap = (baseGap.value * scale.coerceIn(0.75f, 1.25f)).dp
+    val innerGap = (gap.value - 1.5f).coerceAtLeast(4f).dp
+    val sectionSpacer = (4f * scale.coerceIn(0.5f, 1.4f)).dp
 
-    val up = hwDpad(ScCodes.UP)?.let { KeypadButtonSpec("up", "▲", null, it, Color(0xFF29303D)) }
-    val down = hwDpad(ScCodes.DOWN)?.let { KeypadButtonSpec("down", "▼", null, it, Color(0xFF29303D)) }
-    val left = hwDpad(ScCodes.LEFT)?.let { KeypadButtonSpec("left", "◀", null, it, Color(0xFF29303D)) }
-    val right = hwDpad(ScCodes.RIGHT)?.let { KeypadButtonSpec("right", "▶", null, it, Color(0xFF29303D)) }
-    val ok = hwFor(ScCodes.OK)?.let { KeypadButtonSpec("ok", "OK", null, it, Color(0xFF254B88), Color.White) }
+    // Exact height math so 3 D-pad rows + 4 numeric rows fit comfortably inside allocatedHeight.
+    val (softH, dpadH, numH) = if (allocatedHeight != null) {
+        val usable = (allocatedHeight - basePadV * 2 - gap * 4 - innerGap * 2 - sectionSpacer).coerceAtLeast(220.dp)
+        // Proportions: D-pad area (3 rows) = 3 * 0.92 = 2.76, softkeys (2 rows) = 2 * 1.38 = 2.76, numpad (4 rows) = 4 * 1.0 = 4.0
+        val unit = usable / 6.76f
+        val d = (unit * 0.92f).coerceIn(30.dp, 76.dp)
+        val s = ((d * 3f + innerGap * 2f - gap) / 2f).coerceIn(40.dp, 110.dp)
+        val n = (unit * 1.0f).coerceIn(32.dp, 78.dp)
+        Triple(s, d, n)
+    } else {
+        if (compactLandscape) Triple(48.dp, 46.dp, 46.dp)
+        else Triple(56.dp, 54.dp, 52.dp)
+    }
+
+    val primaryFontSp = (if (compactLandscape) 17f else 19f) * scale.coerceIn(0.80f, 1.30f)
+    val labelFontSp = (if (compactLandscape) 11f else 12f) * scale.coerceIn(0.82f, 1.22f)
+    val subFontSp = (9f * scale.coerceIn(0.80f, 1.20f)).sp
+    val cornerRadius = (14f * scale.coerceIn(0.85f, 1.15f)).dp
+
+    val lsoft = hwFor(ScCodes.LSOFT)?.let { KeypadButtonSpec("ls", "MENU", "LSOFT", it, KeyCapStyle.SOFT) }
+    val rsoft = hwFor(ScCodes.RSOFT)?.let { KeypadButtonSpec("rs", "BACK", "RSOFT", it, KeyCapStyle.SOFT) }
+    val call = hwFor(ScCodes.CALL)?.let { KeypadButtonSpec("call", "CALL", null, it, KeyCapStyle.CALL) }
+    val power = KeypadButtonSpec("end", "END", "PWR", NativeCore.KEY_POWER, KeyCapStyle.END)
+
+    val up = hwDpad(ScCodes.UP)?.let { KeypadButtonSpec("up", "▲", null, it, KeyCapStyle.SOFT) }
+    val down = hwDpad(ScCodes.DOWN)?.let { KeypadButtonSpec("down", "▼", null, it, KeyCapStyle.SOFT) }
+    val left = hwDpad(ScCodes.LEFT)?.let { KeypadButtonSpec("left", "◀", null, it, KeyCapStyle.SOFT) }
+    val right = hwDpad(ScCodes.RIGHT)?.let { KeypadButtonSpec("right", "▶", null, it, KeyCapStyle.SOFT) }
+    val ok = hwFor(ScCodes.OK)?.let { KeypadButtonSpec("ok", "OK", null, it, KeyCapStyle.OK) }
 
     val digitRows = listOf(
         listOf(
-            Triple("1", null, ScCodes.DIGIT_1),
+            Triple("1", " ", ScCodes.DIGIT_1),
             Triple("2", "ABC", ScCodes.DIGIT_2),
             Triple("3", "DEF", ScCodes.DIGIT_3),
         ),
@@ -170,18 +221,27 @@ fun MultiTouchKeypad(
             Triple("9", "WXYZ", ScCodes.DIGIT_9),
         ),
         listOf(
-            Triple("*", null, ScCodes.STAR),
+            Triple("*", " ", ScCodes.STAR),
             Triple("0", "+", ScCodes.DIGIT_0),
-            Triple("#", null, ScCodes.HASH),
+            Triple("#", " ", ScCodes.HASH),
         ),
     )
 
+    val deckShape = RoundedCornerShape(20.dp)
+
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(18.dp))
-            .background(Color(0xFF15181F))
-            .border(1.dp, Color(0xFF262C36), RoundedCornerShape(18.dp))
-            .padding(if (compactLandscape) 10.dp else 14.dp)
+            .clip(deckShape)
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        lerp(cs.surfaceContainer, cs.surfaceContainerHigh, 0.35f),
+                        cs.surfaceContainerLow,
+                    )
+                )
+            )
+            .border(1.dp, cs.outlineVariant.copy(alpha = 0.85f), deckShape)
+            .padding(horizontal = basePadH, vertical = basePadV)
             .onGloballyPositioned { coords ->
                 containerOrigin = coords.boundsInRoot().topLeft
             }
@@ -258,46 +318,81 @@ fun MultiTouchKeypad(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(gap),
             ) {
-                lsoft?.let { KeypadCap(it, heldCodes[it.hwCode] == true, softH, hitboxes) }
-                call?.let { KeypadCap(it, heldCodes[it.hwCode] == true, softH, hitboxes) }
+                lsoft?.let {
+                    KeypadCap(
+                        it, heldCodes[it.hwCode] == true, softH, cornerRadius,
+                        primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
+                    )
+                }
+                call?.let {
+                    KeypadCap(
+                        it, heldCodes[it.hwCode] == true, softH, cornerRadius,
+                        primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
+                    )
+                }
             }
 
             // Center 3×3 cross D-pad + OK.
             Column(
                 modifier = Modifier.weight(1.7f),
-                verticalArrangement = Arrangement.spacedBy(gap - 2.dp),
+                verticalArrangement = Arrangement.spacedBy(innerGap),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(gap - 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(innerGap),
                 ) {
                     Spacer(Modifier.weight(1f))
                     Box(Modifier.weight(1.25f)) {
-                        up?.let { KeypadCap(it, heldCodes[it.hwCode] == true, dpadH, hitboxes) }
+                        up?.let {
+                            KeypadCap(
+                                it, heldCodes[it.hwCode] == true, dpadH, cornerRadius,
+                                primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
+                            )
+                        }
                     }
                     Spacer(Modifier.weight(1f))
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(gap - 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(innerGap),
                 ) {
                     Box(Modifier.weight(1.1f)) {
-                        left?.let { KeypadCap(it, heldCodes[it.hwCode] == true, dpadH, hitboxes) }
+                        left?.let {
+                            KeypadCap(
+                                it, heldCodes[it.hwCode] == true, dpadH, cornerRadius,
+                                primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
+                            )
+                        }
                     }
                     Box(Modifier.weight(1.25f)) {
-                        ok?.let { KeypadCap(it, heldCodes[it.hwCode] == true, dpadH, hitboxes) }
+                        ok?.let {
+                            KeypadCap(
+                                it, heldCodes[it.hwCode] == true, dpadH, cornerRadius + 2.dp,
+                                primaryFontSp.sp, (labelFontSp + 1f).sp, subFontSp, hitboxes,
+                            )
+                        }
                     }
                     Box(Modifier.weight(1.1f)) {
-                        right?.let { KeypadCap(it, heldCodes[it.hwCode] == true, dpadH, hitboxes) }
+                        right?.let {
+                            KeypadCap(
+                                it, heldCodes[it.hwCode] == true, dpadH, cornerRadius,
+                                primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
+                            )
+                        }
                     }
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(gap - 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(innerGap),
                 ) {
                     Spacer(Modifier.weight(1f))
                     Box(Modifier.weight(1.25f)) {
-                        down?.let { KeypadCap(it, heldCodes[it.hwCode] == true, dpadH, hitboxes) }
+                        down?.let {
+                            KeypadCap(
+                                it, heldCodes[it.hwCode] == true, dpadH, cornerRadius,
+                                primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
+                            )
+                        }
                     }
                     Spacer(Modifier.weight(1f))
                 }
@@ -307,14 +402,22 @@ fun MultiTouchKeypad(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(gap),
             ) {
-                rsoft?.let { KeypadCap(it, heldCodes[it.hwCode] == true, softH, hitboxes) }
-                KeypadCap(power, heldCodes[power.hwCode] == true, softH, hitboxes)
+                rsoft?.let {
+                    KeypadCap(
+                        it, heldCodes[it.hwCode] == true, softH, cornerRadius,
+                        primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
+                    )
+                }
+                KeypadCap(
+                    power, heldCodes[power.hwCode] == true, softH, cornerRadius,
+                    primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
+                )
             }
         }
 
-        Spacer(Modifier.height(if (compactLandscape) 2.dp else 6.dp))
+        Spacer(Modifier.height(sectionSpacer))
 
-        // Chunky 3×4 numeric grid.
+        // Tactile 3×4 numeric grid.
         for (row in digitRows) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -325,9 +428,13 @@ fun MultiTouchKeypad(
                     Box(Modifier.weight(1f)) {
                         if (hw != null) {
                             KeypadCap(
-                                spec = KeypadButtonSpec(digit, digit, letters, hw),
+                                spec = KeypadButtonSpec(digit, digit, letters, hw, KeyCapStyle.NORMAL),
                                 pressed = heldCodes[hw] == true,
                                 height = numH,
+                                cornerRadius = cornerRadius,
+                                digitFontSize = primaryFontSp.sp,
+                                labelFontSize = labelFontSp.sp,
+                                subFontSize = subFontSp,
                                 hitboxes = hitboxes,
                             )
                         }
@@ -342,41 +449,120 @@ fun MultiTouchKeypad(
 private fun KeypadCap(
     spec: KeypadButtonSpec,
     pressed: Boolean,
-    height: androidx.compose.ui.unit.Dp,
+    height: Dp,
+    cornerRadius: Dp,
+    digitFontSize: TextUnit,
+    labelFontSize: TextUnit,
+    subFontSize: TextUnit,
     hitboxes: MutableMap<Int, Rect>,
 ) {
-    val bg = if (pressed) Color(0xFF3B82F6) else spec.accent
-    val border = if (pressed) Color(0xFF93C5FD) else Color(0xFF353D4B)
-    val fg = if (pressed) Color.White else spec.textColor
-    val shape = RoundedCornerShape(14.dp)
+    val cs = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(cornerRadius)
+
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed) 0.955f else 1f,
+        animationSpec = spring(stiffness = 1400f, dampingRatio = 0.72f),
+        label = "key_scale",
+    )
+
+    val baseTop: Color
+    val baseBottom: Color
+    val baseBorder: Color
+    val baseFg: Color
+    val baseSub: Color
+
+    when (spec.style) {
+        KeyCapStyle.OK -> {
+            baseTop = lerp(cs.primaryContainer, cs.primary, 0.35f)
+            baseBottom = lerp(cs.primaryContainer, Color.Black, 0.16f)
+            baseBorder = cs.primary.copy(alpha = 0.65f)
+            baseFg = cs.onPrimaryContainer
+            baseSub = cs.onPrimaryContainer.copy(alpha = 0.8f)
+        }
+        KeyCapStyle.CALL -> {
+            baseTop = lerp(CallTint, Color.White, 0.08f)
+            baseBottom = lerp(CallTint, Color.Black, 0.22f)
+            baseBorder = CallBorder
+            baseFg = CallText
+            baseSub = CallText.copy(alpha = 0.75f)
+        }
+        KeyCapStyle.END -> {
+            baseTop = lerp(EndTint, Color.White, 0.08f)
+            baseBottom = lerp(EndTint, Color.Black, 0.22f)
+            baseBorder = EndBorder
+            baseFg = EndText
+            baseSub = EndText.copy(alpha = 0.75f)
+        }
+        KeyCapStyle.SOFT -> {
+            baseTop = lerp(cs.surfaceContainerHighest, cs.surfaceVariant, 0.35f)
+            baseBottom = lerp(cs.surfaceContainerHigh, Color.Black, 0.18f)
+            baseBorder = cs.outline.copy(alpha = 0.45f)
+            baseFg = cs.onSurface
+            baseSub = cs.onSurfaceVariant.copy(alpha = 0.85f)
+        }
+        KeyCapStyle.NORMAL -> {
+            baseTop = lerp(cs.surfaceContainerHigh, cs.surfaceVariant, 0.4f)
+            baseBottom = lerp(cs.surfaceContainer, Color.Black, 0.14f)
+            baseBorder = cs.outlineVariant.copy(alpha = 0.9f)
+            baseFg = cs.onSurface
+            baseSub = cs.onSurfaceVariant.copy(alpha = 0.78f)
+        }
+    }
+
+    val topColor = if (pressed) lerp(cs.primary, cs.primaryContainer, 0.22f) else baseTop
+    val bottomColor = if (pressed) cs.primaryContainer else baseBottom
+    val borderColor = if (pressed) cs.primary else baseBorder
+    val fgColor = if (pressed) cs.onPrimary else baseFg
+    val subColor = if (pressed) cs.onPrimary.copy(alpha = 0.82f) else baseSub
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(height)
-            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .defaultMinSize(minWidth = 42.dp, minHeight = 30.dp)
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .clip(shape)
-            .background(bg)
-            .border(if (pressed) 2.dp else 1.dp, border, shape)
+            .background(Brush.verticalGradient(listOf(topColor, bottomColor)))
+            // Crisp top-edge specular highlight for tactile hardware keycap feel.
+            .drawWithContent {
+                drawContent()
+                val highlightAlpha = if (pressed) 0.28f else 0.10f
+                drawLine(
+                    color = Color.White.copy(alpha = highlightAlpha),
+                    start = Offset(cornerRadius.toPx() * 0.5f, 1.5f),
+                    end = Offset(size.width - cornerRadius.toPx() * 0.5f, 1.5f),
+                    strokeWidth = 2f,
+                )
+            }
+            .border(if (pressed) 1.5.dp else 1.dp, borderColor, shape)
             .onGloballyPositioned { coords ->
                 hitboxes[spec.hwCode] = coords.boundsInRoot()
             },
         contentAlignment = Alignment.Center,
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
             Text(
                 text = spec.label,
-                color = fg,
-                fontSize = if (spec.label.length == 1) 19.sp else 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = if (spec.label.length == 1) 0.sp else 0.5.sp,
+                color = fgColor,
+                fontSize = if (spec.label.length == 1) digitFontSize else labelFontSize,
+                fontWeight = if (spec.style == KeyCapStyle.OK) FontWeight.Bold else FontWeight.SemiBold,
+                letterSpacing = if (spec.label.length == 1) 0.sp else 0.6.sp,
+                lineHeight = if (spec.label.length == 1) digitFontSize else labelFontSize,
             )
             if (spec.subLabel != null) {
                 Text(
                     text = spec.subLabel,
-                    color = if (pressed) Color(0xFFDBEAFE) else Color(0xFF8E98A8),
-                    fontSize = 9.sp,
+                    color = subColor,
+                    fontSize = subFontSize,
                     fontWeight = FontWeight.Medium,
+                    letterSpacing = 0.5.sp,
+                    lineHeight = subFontSize,
                 )
             }
         }

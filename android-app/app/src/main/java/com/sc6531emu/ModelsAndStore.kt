@@ -13,6 +13,7 @@ data class KeyCell(
     val col: Int,
     val label: String,
     val scCode: Int?,
+    val hostKey: String? = null,
 ) {
     /** SC6531E/BA hardware `KPD_KEY_STATUS` encoding: `(col << 4) | row`. */
     val hwCode: Int get() = ((col and 0x07) shl 4) or (row and 0x07)
@@ -27,13 +28,121 @@ data class KeymapData(
     fun hwCodeForSc(scCode: Int): Int? =
         cells.firstOrNull { it.scCode == scCode }?.hwCode
 
+    fun cellForSc(scCode: Int): KeyCell? =
+        cells.firstOrNull { it.scCode == scCode }
+
+    fun cellAt(row: Int, col: Int): KeyCell? =
+        cells.firstOrNull { it.row == row && it.col == col }
+
+    /** Return `(row, col)` matrix positions that have more than one mapped entry. */
+    fun conflictingMatrixSlots(): Set<Pair<Int, Int>> {
+        val counts = mutableMapOf<Pair<Int, Int>, Int>()
+        for (cell in cells) {
+            if (cell.scCode != null) {
+                val key = cell.row to cell.col
+                counts[key] = (counts[key] ?: 0) + 1
+            }
+        }
+        return counts.filterValues { it > 1 }.keys
+    }
+
+    /** Return duplicate `sc_code` values mapped to more than one matrix cell. */
+    fun conflictingScCodes(): Set<Int> {
+        val counts = mutableMapOf<Int, Int>()
+        for (cell in cells) {
+            val sc = cell.scCode ?: continue
+            counts[sc] = (counts[sc] ?: 0) + 1
+        }
+        return counts.filterValues { it > 1 }.keys
+    }
+
+    /**
+     * Update or move the mapping for a logical button identified by [oldScCode].
+     * Preserves all other cells, expands `rows`/`cols` (up to 8×8) if needed, and
+     * allows deliberate conflicts to be stored so the editor can highlight them clearly.
+     */
+    fun withButtonUpdated(
+        oldScCode: Int,
+        newRow: Int,
+        newCol: Int,
+        newScCode: Int?,
+        newLabel: String,
+        newHostKey: String?,
+        allowConflictAtTarget: Boolean = false,
+    ): KeymapData {
+        val clampedRow = newRow.coerceIn(0, 7)
+        val clampedCol = newCol.coerceIn(0, 7)
+        val nextRows = maxOf(rows, clampedRow + 1).coerceIn(1, 8)
+        val nextCols = maxOf(cols, clampedCol + 1).coerceIn(1, 8)
+
+        val remaining = cells.filterNot { it.scCode == oldScCode }.toMutableList()
+        if (!allowConflictAtTarget) {
+            remaining.removeAll { it.row == clampedRow && it.col == clampedCol && it.scCode == null }
+        }
+        if (newScCode != null) {
+            remaining.add(
+                KeyCell(
+                    row = clampedRow,
+                    col = clampedCol,
+                    label = newLabel.ifBlank { "0x${newScCode.toString(16).uppercase().padStart(2, '0')}" },
+                    scCode = newScCode and 0xFF,
+                    hostKey = newHostKey?.trim()?.ifBlank { null },
+                )
+            )
+        }
+        return copy(rows = nextRows, cols = nextCols, cells = remaining)
+    }
+
+    /**
+     * Serialize to the exact JSON schema expected by Rust `KeymapProfile`:
+     * `{ "name": "...", "rows": R, "cols": C, "cells": [[{label, sc_code, host_key}|null, ...], ...] }`.
+     * Note: if two edited buttons share a `(row, col)` slot, the last entry wins in the matrix JSON.
+     */
+    fun toJsonString(): String {
+        val rCount = rows.coerceIn(1, 8)
+        val cCount = cols.coerceIn(1, 8)
+        val grid = Array(rCount) { arrayOfNulls<KeyCell>(cCount) }
+        for (cell in cells) {
+            if (cell.row in 0 until rCount && cell.col in 0 until cCount && cell.scCode != null) {
+                grid[cell.row][cell.col] = cell
+            }
+        }
+        val root = JSONObject()
+        root.put("name", name.ifBlank { "Custom Keymap" })
+        root.put("rows", rCount)
+        root.put("cols", cCount)
+        val cellsArr = JSONArray()
+        for (r in 0 until rCount) {
+            val rowArr = JSONArray()
+            for (c in 0 until cCount) {
+                val cell = grid[r][c]
+                if (cell == null) {
+                    rowArr.put(JSONObject.NULL)
+                } else {
+                    rowArr.put(JSONObject().apply {
+                        put("label", cell.label)
+                        put("sc_code", cell.scCode)
+                        if (cell.hostKey != null) {
+                            put("host_key", cell.hostKey)
+                        } else {
+                            put("host_key", JSONObject.NULL)
+                        }
+                    })
+                }
+            }
+            cellsArr.put(rowArr)
+        }
+        root.put("cells", cellsArr)
+        return root.toString(2)
+    }
+
     companion object {
         fun fromJson(json: String): KeymapData? = runCatching {
             val obj = JSONObject(json)
             if (obj.has("error")) return null
             val name = obj.optString("name", "Keymap")
-            val rows = obj.optInt("rows", 5)
-            val cols = obj.optInt("cols", 8)
+            val rows = obj.optInt("rows", 5).coerceIn(1, 8)
+            val cols = obj.optInt("cols", 8).coerceIn(1, 8)
             val list = mutableListOf<KeyCell>()
             val cellsArr = obj.optJSONArray("cells")
             if (cellsArr != null) {
@@ -42,7 +151,8 @@ data class KeymapData(
                     for (c in 0 until rowArr.length()) {
                         val cell = rowArr.optJSONObject(c) ?: continue
                         val sc = if (cell.isNull("sc_code")) null else cell.optInt("sc_code")
-                        list.add(KeyCell(r, c, cell.optString("label", ""), sc))
+                        val hk = if (cell.isNull("host_key")) null else cell.optString("host_key").ifBlank { null }
+                        list.add(KeyCell(r, c, cell.optString("label", ""), sc, hk))
                     }
                 }
             }
@@ -130,7 +240,10 @@ data class EmuProfile(
 
 class ProfileRepository(private val context: Context) {
     private val file = File(context.filesDir, "profiles.json")
+    private val prefs = context.getSharedPreferences("sc6531emu_prefs", Context.MODE_PRIVATE)
     private val romsDir = File(context.filesDir, "roms").apply { mkdirs() }
+    val keymapsDir = File(context.filesDir, "keymaps").apply { mkdirs() }
+    val sdImagesDir = File(context.filesDir, "sd_images").apply { mkdirs() }
 
     fun load(): Pair<Int, List<EmuProfile>> {
         if (!file.isFile) return 0 to EmuProfile.defaultProfiles()
@@ -153,7 +266,61 @@ class ProfileRepository(private val context: Context) {
             put("active", activeIndex.coerceIn(0, (profiles.size - 1).coerceAtLeast(0)))
             put("profiles", JSONArray().apply { profiles.forEach { put(it.toJson()) } })
         }
-        file.writeText(root.toString(2))
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        tmp.writeText(root.toString(2))
+        if (!tmp.renameTo(file)) {
+            file.writeText(root.toString(2))
+            tmp.delete()
+        }
+    }
+
+    fun loadSplitRatio(): Float =
+        prefs.getFloat(KEY_SPLIT_RATIO, DEFAULT_SPLIT_RATIO).coerceIn(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+
+    fun saveSplitRatio(ratio: Float) {
+        prefs.edit().putFloat(KEY_SPLIT_RATIO, ratio.coerceIn(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)).apply()
+    }
+
+    fun listCustomKeymaps(): List<File> =
+        keymapsDir.listFiles { f ->
+            f.isFile && (f.name.endsWith(".json", true) || f.name.endsWith(".toml", true))
+        }?.sortedBy { it.name.lowercase() } ?: emptyList()
+
+    fun saveCustomKeymap(rawName: String, jsonText: String): File {
+        val safeBase = rawName.trim()
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .trim('_', '.')
+            .ifBlank { "custom_keymap" }
+        val fileName = if (safeBase.endsWith(".json", true)) safeBase else "$safeBase.json"
+        val dest = File(keymapsDir, fileName)
+        val tmp = File(keymapsDir, "$fileName.tmp")
+        tmp.writeText(jsonText)
+        if (!tmp.renameTo(dest)) {
+            dest.writeText(jsonText)
+            tmp.delete()
+        }
+        return dest
+    }
+
+    fun deleteCustomKeymap(fileName: String): Boolean {
+        val target = File(keymapsDir, File(fileName).name)
+        return target.isFile && target.delete()
+    }
+
+    fun listSdImages(): List<File> =
+        sdImagesDir.listFiles { f ->
+            f.isFile && f.name.endsWith(".img", true)
+        }?.sortedBy { it.name.lowercase() } ?: emptyList()
+
+    fun deleteSdImage(fileName: String): Boolean {
+        val target = File(sdImagesDir, File(fileName).name)
+        return target.isFile && target.delete()
+    }
+
+    fun exportFileToSaf(sourceFile: File, destUri: Uri) {
+        context.contentResolver.openOutputStream(destUri)?.use { output ->
+            sourceFile.inputStream().use { input -> input.copyTo(output, bufferSize = 64 * 1024) }
+        } ?: error("Cannot open destination file for export")
     }
 
     /** Copy a SAF document read-only into app-private `filesDir/roms/`. */
@@ -171,9 +338,22 @@ class ProfileRepository(private val context: Context) {
         context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
             ?: error("Cannot read keymap file")
 
-    private fun resolveDisplayName(uri: Uri): String? =
+    fun resolveDisplayName(uri: Uri): String? =
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getString(0) else null
             }
+
+    fun resolveFileSize(uri: Uri): Long =
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else 0L
+            } ?: 0L
+
+    companion object {
+        const val KEY_SPLIT_RATIO = "lcd_split_ratio"
+        const val DEFAULT_SPLIT_RATIO = 0.40f
+        const val MIN_SPLIT_RATIO = 0.22f
+        const val MAX_SPLIT_RATIO = 0.62f
+    }
 }
