@@ -22,6 +22,13 @@ android {
     }
 
     buildTypes {
+        create("perf") {
+            initWith(getByName("release"))
+            isDebuggable = false
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
@@ -66,6 +73,13 @@ tasks.matching { it.name == "preBuild" }.configureEach {
     if (!skipRust) {
         dependsOn(buildRustArm64)
     }
+}
+
+// Keep offline `assemblePerf` working when lint-gradle isn't cached locally.
+tasks.matching {
+    it.name.contains("Perf") && it.name.contains("lintVital", ignoreCase = true)
+}.configureEach {
+    enabled = false
 }
 
 dependencies {

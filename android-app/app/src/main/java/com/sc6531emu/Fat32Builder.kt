@@ -3,6 +3,7 @@ package com.sc6531emu
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import androidx.compose.runtime.Immutable
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -14,6 +15,7 @@ import java.util.UUID
 /**
  * Pure-Kotlin staged entry for the in-app MBR + FAT32 SD Image Builder.
  */
+@Immutable
 data class StagedEntry(
     val id: String = UUID.randomUUID().toString(),
     val name: String,

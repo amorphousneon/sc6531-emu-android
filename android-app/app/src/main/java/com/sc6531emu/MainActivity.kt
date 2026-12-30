@@ -15,9 +15,14 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     private var nativeHandle: Long = 0L
@@ -43,7 +48,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             Sc6531EmuTheme {
                 var profiles by remember { mutableStateOf(savedProfiles) }
-                var activeIndex by remember { mutableIntStateOf(savedActive) }
+                var activeIndex by remember { mutableIntStateOf(savedActive.coerceIn(0, savedProfiles.lastIndex)) }
                 var showMenu by remember { mutableStateOf(savedProfiles[savedActive].flashPath == null) }
                 var wasRunningBeforeMenu by remember { mutableStateOf(false) }
                 var splitRatio by remember { mutableFloatStateOf(savedSplitRatio) }
@@ -61,6 +66,13 @@ class MainActivity : ComponentActivity() {
                 var uiState by remember {
                     val p = savedProfiles[savedActive]
                     mutableStateOf(EmulatorUiState(profileName = p.name, chip = p.chip))
+                }
+
+                fun persistProfilesAsync(nextIndex: Int, nextProfiles: List<EmuProfile>) {
+                    val snapshot = nextProfiles.toList()
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        repo.save(nextIndex, snapshot)
+                    }
                 }
 
                 fun openMenu() {
@@ -81,83 +93,90 @@ class MainActivity : ComponentActivity() {
                 }
 
                 fun bootProfile(p: EmuProfile) {
-                    val flash = p.flashPath?.let { File(it) }?.takeIf { it.isFile }?.readBytes()
-                    val sdboot = p.sdboot1Path?.let { File(it) }?.takeIf { it.isFile }?.readBytes()
-                    val fpmenu = p.fpmenuPath?.let { File(it) }?.takeIf { it.isFile }?.readBytes()
-                    val spec = p.customKeymapContent ?: p.keymapSpec
-                    val ok = NativeCore.nativeBoot(
-                        handle = nativeHandle,
-                        name = p.name,
-                        mode = p.mode,
-                        chip = p.chip,
-                        flashBytes = flash,
-                        sdboot1Bytes = sdboot,
-                        fpmenuBytes = fpmenu,
-                        sdImagePath = p.sdImagePath,
-                        loadAddr = -1L,
-                        entry = -1L,
-                        keymapSpec = spec,
-                        realtimeSyst = p.realtimeSyst,
-                    )
-                    if (ok) {
-                        jniError = null
-                        lastPixelSeq = -1L
-                        wasRunningBeforeMenu = false
-                        KeymapData.fromJson(NativeCore.nativeResolveKeymapJson(spec, p.chip))?.let {
-                            activeKeymap = it
+                    lifecycleScope.launch {
+                        val (flash, sdboot, fpmenu) = withContext(Dispatchers.IO) {
+                            Triple(
+                                p.flashPath?.let { File(it) }?.takeIf { it.isFile }?.readBytes(),
+                                p.sdboot1Path?.let { File(it) }?.takeIf { it.isFile }?.readBytes(),
+                                p.fpmenuPath?.let { File(it) }?.takeIf { it.isFile }?.readBytes(),
+                            )
                         }
-                        uiState = uiState.copy(
-                            profileName = p.name,
+                        val spec = p.customKeymapContent ?: p.keymapSpec
+                        val ok = NativeCore.nativeBoot(
+                            handle = nativeHandle,
+                            name = p.name,
+                            mode = p.mode,
                             chip = p.chip,
-                            error = null,
+                            flashBytes = flash,
+                            sdboot1Bytes = sdboot,
+                            fpmenuBytes = fpmenu,
+                            sdImagePath = p.sdImagePath,
+                            loadAddr = -1L,
+                            entry = -1L,
+                            keymapSpec = spec,
+                            realtimeSyst = p.realtimeSyst,
                         )
-                    } else {
-                        // Do not overwrite active UI profile/keymap when nativeBoot rejects the request.
-                        val err = NativeCore.nativeGetLastError(nativeHandle) ?: "Boot failed"
-                        jniError = err
-                        uiState = uiState.copy(error = err)
+                        if (ok) {
+                            jniError = null
+                            lastPixelSeq = -1L
+                            wasRunningBeforeMenu = false
+                            KeymapData.fromJson(NativeCore.nativeResolveKeymapJson(spec, p.chip))?.let {
+                                activeKeymap = it
+                            }
+                            uiState = uiState.copy(
+                                profileName = p.name,
+                                chip = p.chip,
+                                error = null,
+                            )
+                        } else {
+                            // Do not overwrite active UI profile/keymap when nativeBoot rejects the request.
+                            val err = NativeCore.nativeGetLastError(nativeHandle) ?: "Boot failed"
+                            jniError = err
+                            uiState = uiState.copy(error = err)
+                        }
                     }
                 }
 
-                // ~60 Hz frame/telemetry pull loop.
-                LaunchedEffect(nativeHandle) {
+                // ~60 Hz frame/telemetry pull loop — paused while MenuScreen is open so telemetry
+                // updates NEVER trigger recompositions or frame jank inside the menu window.
+                LaunchedEffect(nativeHandle, showMenu) {
+                    if (showMenu || nativeHandle == 0L) return@LaunchedEffect
+                    lastPixelSeq = -1L
                     while (true) {
-                        if (nativeHandle != 0L) {
-                            val updated = NativeCore.nativePullFrame(nativeHandle, pixelBuffer, lastPixelSeq, stats)
-                            val w = stats[NativeCore.STAT_WIDTH].toInt().coerceAtLeast(1)
-                            val h = stats[NativeCore.STAT_HEIGHT].toInt().coerceAtLeast(1)
-                            if (updated) {
-                                lastPixelSeq = stats[NativeCore.STAT_PIXEL_SEQ]
-                                val bmp = if (bitmap != null && bitmap!!.width == w && bitmap!!.height == h) {
-                                    bitmap!!
-                                } else {
-                                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                                }
-                                pixelBuffer.rewind()
-                                bmp.copyPixelsFromBuffer(pixelBuffer)
-                                bitmap = bmp
-                                frameTick++
+                        val updated = NativeCore.nativePullFrame(nativeHandle, pixelBuffer, lastPixelSeq, stats)
+                        val w = stats[NativeCore.STAT_WIDTH].toInt().coerceAtLeast(1)
+                        val h = stats[NativeCore.STAT_HEIGHT].toInt().coerceAtLeast(1)
+                        if (updated) {
+                            lastPixelSeq = stats[NativeCore.STAT_PIXEL_SEQ]
+                            val bmp = if (bitmap != null && bitmap!!.width == w && bitmap!!.height == h) {
+                                bitmap!!
+                            } else {
+                                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                             }
-                            val flags = stats[NativeCore.STAT_FLAGS]
-                            uiState = uiState.copy(
-                                fbWidth = w,
-                                fbHeight = h,
-                                pc = stats[NativeCore.STAT_PC],
-                                mips = stats[NativeCore.STAT_MIPS_X100] / 100.0,
-                                fps = stats[NativeCore.STAT_FPS_X100] / 100.0,
-                                chip = stats[NativeCore.STAT_CHIP].toInt(),
-                                activeKeyByte = stats[NativeCore.STAT_KEY_CODE].toInt(),
-                                booted = (flags and NativeCore.FLAG_BOOTED) != 0L,
-                                paused = (flags and NativeCore.FLAG_PAUSED) != 0L,
-                                halted = (flags and NativeCore.FLAG_HALTED) != 0L,
-                                autoDpadQuarters = stats[NativeCore.STAT_AUTO_DPAD].toInt(),
-                                error = if ((flags and NativeCore.FLAG_ERROR) != 0L) {
-                                    NativeCore.nativeGetLastError(nativeHandle) ?: "Worker error"
-                                } else {
-                                    jniError
-                                },
-                            )
+                            pixelBuffer.rewind()
+                            bmp.copyPixelsFromBuffer(pixelBuffer)
+                            bitmap = bmp
+                            frameTick++
                         }
+                        val flags = stats[NativeCore.STAT_FLAGS]
+                        uiState = uiState.copy(
+                            fbWidth = w,
+                            fbHeight = h,
+                            pc = stats[NativeCore.STAT_PC],
+                            mips = stats[NativeCore.STAT_MIPS_X100] / 100.0,
+                            fps = stats[NativeCore.STAT_FPS_X100] / 100.0,
+                            chip = stats[NativeCore.STAT_CHIP].toInt(),
+                            activeKeyByte = stats[NativeCore.STAT_KEY_CODE].toInt(),
+                            booted = (flags and NativeCore.FLAG_BOOTED) != 0L,
+                            paused = (flags and NativeCore.FLAG_PAUSED) != 0L,
+                            halted = (flags and NativeCore.FLAG_HALTED) != 0L,
+                            autoDpadQuarters = stats[NativeCore.STAT_AUTO_DPAD].toInt(),
+                            error = if ((flags and NativeCore.FLAG_ERROR) != 0L) {
+                                NativeCore.nativeGetLastError(nativeHandle) ?: "Worker error"
+                            } else {
+                                jniError
+                            },
+                        )
                         delay(16L)
                     }
                 }
@@ -170,12 +189,66 @@ class MainActivity : ComponentActivity() {
                         activeKeymap = activeKeymap,
                         repo = repo,
                         onSelectProfile = { idx ->
-                            activeIndex = idx
-                            repo.save(activeIndex, profiles)
+                            val clamped = idx.coerceIn(0, profiles.lastIndex)
+                            activeIndex = clamped
+                            uiState = uiState.copy(
+                                profileName = profiles[clamped].name,
+                                chip = profiles[clamped].chip,
+                            )
+                            persistProfilesAsync(clamped, profiles)
                         },
                         onUpdateProfile = { idx, updated ->
-                            profiles = profiles.toMutableList().also { it[idx] = updated }
-                            repo.save(activeIndex, profiles)
+                            if (idx in profiles.indices) {
+                                val next = profiles.toMutableList().also { it[idx] = updated }
+                                profiles = next
+                                if (idx == activeIndex) {
+                                    uiState = uiState.copy(profileName = updated.name, chip = updated.chip)
+                                }
+                                persistProfilesAsync(activeIndex, next)
+                            }
+                        },
+                        onCreateProfile = { name ->
+                            val cur = profiles.getOrNull(activeIndex)
+                            val created = EmuProfile(
+                                id = UUID.randomUUID().toString(),
+                                name = name.trim().ifBlank { "Custom Profile ${profiles.size + 1}" },
+                                mode = cur?.mode ?: NativeCore.MODE_STAGE2,
+                                chip = cur?.chip ?: NativeCore.CHIP_SC6531E,
+                                keymapSpec = cur?.keymapSpec ?: "sc6531e",
+                                customKeymapContent = cur?.customKeymapContent,
+                                realtimeSyst = cur?.realtimeSyst ?: true,
+                            )
+                            val next = profiles + created
+                            val nextIdx = next.lastIndex
+                            profiles = next
+                            activeIndex = nextIdx
+                            uiState = uiState.copy(profileName = created.name, chip = created.chip)
+                            persistProfilesAsync(nextIdx, next)
+                        },
+                        onDuplicateProfile = { idx ->
+                            val src = profiles.getOrNull(idx) ?: return@MenuScreen
+                            val dup = src.copy(
+                                id = UUID.randomUUID().toString(),
+                                name = "${src.name} (Copy)",
+                            )
+                            val next = profiles + dup
+                            val nextIdx = next.lastIndex
+                            profiles = next
+                            activeIndex = nextIdx
+                            uiState = uiState.copy(profileName = dup.name, chip = dup.chip)
+                            persistProfilesAsync(nextIdx, next)
+                        },
+                        onDeleteProfile = { idx ->
+                            if (profiles.size <= 1 || idx !in profiles.indices) return@MenuScreen
+                            val next = profiles.toMutableList().also { it.removeAt(idx) }
+                            val nextIdx = activeIndex.coerceAtMost(next.lastIndex)
+                            profiles = next
+                            activeIndex = nextIdx
+                            uiState = uiState.copy(
+                                profileName = next[nextIdx].name,
+                                chip = next[nextIdx].chip,
+                            )
+                            persistProfilesAsync(nextIdx, next)
                         },
                         onImportFile = { slot, uri, onDone ->
                             val path = repo.importSafFile(uri, slot)
@@ -251,6 +324,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        // Compose draws the single root background fill — drop the legacy window fill to avoid overdraw.
+        window.setBackgroundDrawable(null)
     }
 
     override fun onPause() {

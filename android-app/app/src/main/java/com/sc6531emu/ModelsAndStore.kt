@@ -3,11 +3,13 @@ package com.sc6531emu
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
+@Immutable
 data class KeyCell(
     val row: Int,
     val col: Int,
@@ -19,6 +21,7 @@ data class KeyCell(
     val hwCode: Int get() = ((col and 0x07) shl 4) or (row and 0x07)
 }
 
+@Immutable
 data class KeymapData(
     val name: String,
     val rows: Int,
@@ -173,6 +176,7 @@ data class KeymapData(
     }
 }
 
+@Immutable
 data class EmuProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -238,8 +242,24 @@ data class EmuProfile(
     }
 }
 
+@Immutable
+data class CustomKeymapEntry(
+    val fileName: String,
+    val displayName: String,
+    val path: String,
+    val sizeBytes: Long,
+)
+
+@Immutable
+data class SdImageEntry(
+    val fileName: String,
+    val path: String,
+    val sizeBytes: Long,
+)
+
 class ProfileRepository(private val context: Context) {
     private val file = File(context.filesDir, "profiles.json")
+    private val saveLock = Any()
     private val prefs = context.getSharedPreferences("sc6531emu_prefs", Context.MODE_PRIVATE)
     private val romsDir = File(context.filesDir, "roms").apply { mkdirs() }
     val keymapsDir = File(context.filesDir, "keymaps").apply { mkdirs() }
@@ -249,28 +269,40 @@ class ProfileRepository(private val context: Context) {
         if (!file.isFile) return 0 to EmuProfile.defaultProfiles()
         return runCatching {
             val root = JSONObject(file.readText())
-            val active = root.optInt("active", 0)
+            val activeId = root.optString("activeId").ifBlank { null }
+            val activeIdx = root.optInt("active", 0)
             val arr = root.optJSONArray("profiles") ?: return 0 to EmuProfile.defaultProfiles()
             val list = buildList {
                 for (i in 0 until arr.length()) {
                     add(EmuProfile.fromJson(arr.getJSONObject(i)))
                 }
             }
-            if (list.isEmpty()) 0 to EmuProfile.defaultProfiles()
-            else active.coerceIn(0, list.lastIndex) to list
+            if (list.isEmpty()) {
+                0 to EmuProfile.defaultProfiles()
+            } else {
+                val resolved = activeId?.let { id -> list.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
+                    ?: activeIdx.coerceIn(0, list.lastIndex)
+                resolved to list
+            }
         }.getOrElse { 0 to EmuProfile.defaultProfiles() }
     }
 
     fun save(activeIndex: Int, profiles: List<EmuProfile>) {
+        if (profiles.isEmpty()) return
+        val clamped = activeIndex.coerceIn(0, profiles.lastIndex)
         val root = JSONObject().apply {
-            put("active", activeIndex.coerceIn(0, (profiles.size - 1).coerceAtLeast(0)))
+            put("active", clamped)
+            put("activeId", profiles[clamped].id)
             put("profiles", JSONArray().apply { profiles.forEach { put(it.toJson()) } })
         }
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeText(root.toString(2))
-        if (!tmp.renameTo(file)) {
-            file.writeText(root.toString(2))
-            tmp.delete()
+        val text = root.toString(2)
+        synchronized(saveLock) {
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(text)
+            if (!tmp.renameTo(file)) {
+                file.writeText(text)
+                tmp.delete()
+            }
         }
     }
 
@@ -281,25 +313,104 @@ class ProfileRepository(private val context: Context) {
         prefs.edit().putFloat(KEY_SPLIT_RATIO, ratio.coerceIn(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)).apply()
     }
 
-    fun listCustomKeymaps(): List<File> =
+    fun listCustomKeymapEntries(): List<CustomKeymapEntry> =
         keymapsDir.listFiles { f ->
             f.isFile && (f.name.endsWith(".json", true) || f.name.endsWith(".toml", true))
-        }?.sortedBy { it.name.lowercase() } ?: emptyList()
+        }?.sortedBy { it.name.lowercase() }?.map { f ->
+            val display = runCatching {
+                if (f.name.endsWith(".json", true)) {
+                    JSONObject(f.readText()).optString("name").ifBlank { f.nameWithoutExtension }
+                } else {
+                    f.nameWithoutExtension
+                }
+            }.getOrDefault(f.nameWithoutExtension)
+            CustomKeymapEntry(
+                fileName = f.name,
+                displayName = display,
+                path = f.absolutePath,
+                sizeBytes = f.length(),
+            )
+        } ?: emptyList()
 
-    fun saveCustomKeymap(rawName: String, jsonText: String): File {
+    fun sanitizeKeymapFileName(rawName: String): String {
         val safeBase = rawName.trim()
             .replace(Regex("[^a-zA-Z0-9._-]"), "_")
             .trim('_', '.')
             .ifBlank { "custom_keymap" }
-        val fileName = if (safeBase.endsWith(".json", true)) safeBase else "$safeBase.json"
+        val withoutExt = safeBase.removeSuffix(".json").removeSuffix(".JSON")
+            .removeSuffix(".toml").removeSuffix(".TOML")
+            .ifBlank { "custom_keymap" }
+        val guarded = if (withoutExt.lowercase() in BUILT_IN_KEYMAP_IDS) "${withoutExt}_custom" else withoutExt
+        return "$guarded.json"
+    }
+
+    fun uniqueCustomKeymapFileName(rawName: String): String {
+        val initial = sanitizeKeymapFileName(rawName)
+        if (!File(keymapsDir, initial).exists()) return initial
+        val stem = initial.removeSuffix(".json")
+        var n = 2
+        while (true) {
+            val cand = "${stem}_$n.json"
+            if (!File(keymapsDir, cand).exists()) return cand
+            n++
+        }
+    }
+
+    fun saveCustomKeymap(rawName: String, jsonText: String, exactFileName: String? = null): File {
+        val fileName = exactFileName?.let { File(it).name }?.takeIf {
+            it.endsWith(".json", true)
+        } ?: sanitizeKeymapFileName(rawName)
         val dest = File(keymapsDir, fileName)
-        val tmp = File(keymapsDir, "$fileName.tmp")
-        tmp.writeText(jsonText)
-        if (!tmp.renameTo(dest)) {
-            dest.writeText(jsonText)
-            tmp.delete()
+        synchronized(saveLock) {
+            val tmp = File(keymapsDir, "$fileName.tmp")
+            tmp.writeText(jsonText)
+            if (!tmp.renameTo(dest)) {
+                dest.writeText(jsonText)
+                tmp.delete()
+            }
         }
         return dest
+    }
+
+    fun duplicateCustomKeymap(baseName: String, keymap: KeymapData): Pair<File, String> {
+        val uniqueFile = uniqueCustomKeymapFileName("${baseName}_copy")
+        val nextName = uniqueFile.removeSuffix(".json")
+        val json = keymap.copy(name = nextName).toJsonString()
+        val saved = saveCustomKeymap(nextName, json, exactFileName = uniqueFile)
+        return saved to json
+    }
+
+    fun renameCustomKeymap(oldFileName: String, newRawName: String): Pair<File, String>? {
+        val oldFile = File(keymapsDir, File(oldFileName).name)
+        if (!oldFile.isFile) return null
+        val newFileName = sanitizeKeymapFileName(newRawName)
+        val newFile = File(keymapsDir, newFileName)
+        val newDisplay = newRawName.trim().ifBlank { newFile.nameWithoutExtension }
+        val updatedJson = if (oldFile.name.endsWith(".json", true)) {
+            runCatching {
+                val obj = JSONObject(oldFile.readText())
+                obj.put("name", newDisplay)
+                obj.toString(2)
+            }.getOrElse { oldFile.readText() }
+        } else {
+            oldFile.readText()
+        }
+        synchronized(saveLock) {
+            if (oldFile.absolutePath == newFile.absolutePath) {
+                newFile.writeText(updatedJson)
+            } else {
+                val target = if (newFile.exists()) File(keymapsDir, uniqueCustomKeymapFileName(newDisplay)) else newFile
+                target.writeText(updatedJson)
+                oldFile.delete()
+                return target to updatedJson
+            }
+        }
+        return newFile to updatedJson
+    }
+
+    fun readCustomKeymapText(fileName: String): String? {
+        val target = File(keymapsDir, File(fileName).name)
+        return if (target.isFile) runCatching { target.readText() }.getOrNull() else null
     }
 
     fun deleteCustomKeymap(fileName: String): Boolean {
@@ -307,10 +418,12 @@ class ProfileRepository(private val context: Context) {
         return target.isFile && target.delete()
     }
 
-    fun listSdImages(): List<File> =
+    fun listSdImageEntries(): List<SdImageEntry> =
         sdImagesDir.listFiles { f ->
             f.isFile && f.name.endsWith(".img", true)
-        }?.sortedBy { it.name.lowercase() } ?: emptyList()
+        }?.sortedBy { it.name.lowercase() }?.map { f ->
+            SdImageEntry(fileName = f.name, path = f.absolutePath, sizeBytes = f.length())
+        } ?: emptyList()
 
     fun deleteSdImage(fileName: String): Boolean {
         val target = File(sdImagesDir, File(fileName).name)
@@ -351,6 +464,7 @@ class ProfileRepository(private val context: Context) {
             } ?: 0L
 
     companion object {
+        val BUILT_IN_KEYMAP_IDS = setOf("sc6531e", "ipro", "mixx", "i2163", "itel", "sc6531ba", "ba", "da", "e")
         const val KEY_SPLIT_RATIO = "lcd_split_ratio"
         const val DEFAULT_SPLIT_RATIO = 0.40f
         const val MIN_SPLIT_RATIO = 0.22f
