@@ -1,5 +1,7 @@
 package com.sc6531emu
 
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
@@ -296,6 +298,16 @@ class MainActivity : ComponentActivity() {
                         onCycleRotate = {
                             NativeCore.nativeReleaseAllKeys(nativeHandle)
                             uiState = uiState.copy(screenQuarterTurns = (uiState.screenQuarterTurns + 1) and 3)
+                        },
+                        onToggleOrientation = {
+                            NativeCore.nativeReleaseAllKeys(nativeHandle)
+                            val currentlyLandscape =
+                                resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                            requestedOrientation = if (currentlyLandscape) {
+                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                            } else {
+                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                            }
                         },
                         onCycleLayout = {
                             val next = (uiState.layoutMode + 1) % 3

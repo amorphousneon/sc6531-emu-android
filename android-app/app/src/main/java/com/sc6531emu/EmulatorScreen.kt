@@ -36,6 +36,8 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.StayCurrentLandscape
+import androidx.compose.material.icons.filled.StayCurrentPortrait
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -44,7 +46,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,7 +54,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
@@ -62,12 +63,13 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-@Immutable
+@androidx.compose.runtime.Immutable
 data class EmulatorUiState(
     val profileName: String = "No profile loaded",
     val chip: Int = NativeCore.CHIP_SC6531E,
@@ -91,6 +93,10 @@ data class EmulatorUiState(
         get() = dpadOverrideQuarters ?: ((screenQuarterTurns + autoDpadQuarters) and 3)
 }
 
+private val ErrorBannerShape = RoundedCornerShape(10.dp)
+private val LcdFrameShape = RoundedCornerShape(12.dp)
+private val TelemetryShape = RoundedCornerShape(8.dp)
+
 @Composable
 fun EmulatorScreen(
     state: EmulatorUiState,
@@ -104,6 +110,7 @@ fun EmulatorScreen(
     onTogglePause: () -> Unit,
     onReset: () -> Unit,
     onCycleRotate: () -> Unit,
+    onToggleOrientation: () -> Unit,
     onCycleLayout: () -> Unit,
     onCycleDpadRot: () -> Unit,
     onToggleHaptics: () -> Unit,
@@ -113,56 +120,81 @@ fun EmulatorScreen(
     val cs = MaterialTheme.colorScheme
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
+    // Guarantee no stuck keys across orientation changes (button or sensor rotation).
+    LaunchedEffect(isLandscape) {
+        onReleaseAll()
+    }
+
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = cs.background,
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Compact edge-to-edge top bar (with status bar + cutout padding).
+            // Compact edge-to-edge top bar (single row in landscape, 2 rows in portrait).
             TopControlBar(
                 state = state,
+                isLandscape = isLandscape,
                 onOpenSettings = onOpenSettings,
                 onTogglePause = onTogglePause,
                 onReset = onReset,
                 onCycleRotate = onCycleRotate,
+                onToggleOrientation = onToggleOrientation,
                 onCycleLayout = onCycleLayout,
                 onCycleDpadRot = onCycleDpadRot,
                 onToggleHaptics = onToggleHaptics,
             )
 
-            // Error banner if boot failed or ROM missing.
             if (state.error != null) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 4.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(cs.errorContainer)
-                        .border(1.dp, cs.error.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .background(cs.errorContainer, ErrorBannerShape)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
                 ) {
                     Text(
                         text = state.error,
                         color = cs.onErrorContainer,
                         fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
             if (isLandscape) {
+                // Shared multi-touch tracker so left D-pad and right numpad work simultaneously.
+                val sharedTouch = rememberSharedMultiTouchState(
+                    keymap = keymap,
+                    dpadQuarterTurns = state.effectiveDpadQuarters,
+                    onRawKey = onRawKey,
+                    onReleaseAll = onReleaseAll,
+                )
+
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
                         .windowInsetsPadding(WindowInsets.safeDrawing)
-                        .padding(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    // Left column: D-pad + OK + LSOFT/RSOFT.
+                    LandscapeLeftPad(
+                        keymap = keymap,
+                        dpadQuarterTurns = state.effectiveDpadQuarters,
+                        touchState = sharedTouch,
+                        hapticsEnabled = state.hapticsEnabled,
+                        onRawKey = onRawKey,
+                        modifier = Modifier.weight(1.05f),
+                    )
+
+                    // Center column: maximum-height LCD + compact telemetry underneath.
                     Column(
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(1.35f)
                             .fillMaxHeight(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Box(
@@ -173,16 +205,17 @@ fun EmulatorScreen(
                         ) {
                             LcdDisplay(bitmap, frameTick, state.screenQuarterTurns, state.fbWidth, state.fbHeight)
                         }
-                        TelemetryStrip(state)
+                        TelemetryStrip(state, compact = true)
                     }
-                    MultiTouchKeypad(
+
+                    // Right column: CALL/END + full 3×4 numeric keypad.
+                    LandscapeRightPad(
                         keymap = keymap,
                         dpadQuarterTurns = state.effectiveDpadQuarters,
+                        touchState = sharedTouch,
                         hapticsEnabled = state.hapticsEnabled,
-                        compactLandscape = true,
                         onRawKey = onRawKey,
-                        onReleaseAll = onReleaseAll,
-                        modifier = Modifier.weight(1.15f),
+                        modifier = Modifier.weight(1.05f),
                     )
                 }
             } else {
@@ -228,10 +261,10 @@ fun EmulatorScreen(
 
                         TelemetryStrip(
                             state = state,
+                            compact = false,
                             modifier = Modifier.height(telemetryHeight),
                         )
 
-                        // Draggable split handle divider.
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -265,10 +298,10 @@ fun EmulatorScreen(
                                 modifier = Modifier
                                     .width(if (isDraggingDivider) 64.dp else 44.dp)
                                     .height(if (isDraggingDivider) 5.dp else 4.dp)
-                                    .clip(CircleShape)
                                     .background(
                                         if (isDraggingDivider) cs.primary
-                                        else cs.outlineVariant.copy(alpha = 0.95f)
+                                        else cs.outlineVariant.copy(alpha = 0.95f),
+                                        CircleShape,
                                     ),
                             )
                         }
@@ -277,7 +310,6 @@ fun EmulatorScreen(
                             keymap = keymap,
                             dpadQuarterTurns = state.effectiveDpadQuarters,
                             hapticsEnabled = state.hapticsEnabled,
-                            compactLandscape = false,
                             onRawKey = onRawKey,
                             onReleaseAll = onReleaseAll,
                             allocatedHeight = keypadHeight,
@@ -295,10 +327,12 @@ fun EmulatorScreen(
 @Composable
 private fun TopControlBar(
     state: EmulatorUiState,
+    isLandscape: Boolean,
     onOpenSettings: () -> Unit,
     onTogglePause: () -> Unit,
     onReset: () -> Unit,
     onCycleRotate: () -> Unit,
+    onToggleOrientation: () -> Unit,
     onCycleLayout: () -> Unit,
     onCycleDpadRot: () -> Unit,
     onToggleHaptics: () -> Unit,
@@ -317,6 +351,17 @@ private fun TopControlBar(
         2 -> "D-Pad: 180°"
         else -> "D-Pad: 270°"
     }
+    val statusDotColor = when {
+        state.error != null -> cs.error
+        state.paused || !state.booted -> Color(0xFFEAB308)
+        else -> Color(0xFF22C55E)
+    }
+    val chipColors = FilterChipDefaults.filterChipColors(
+        containerColor = cs.surfaceVariant,
+        selectedContainerColor = cs.primaryContainer,
+        labelColor = cs.onSurfaceVariant,
+        selectedLabelColor = cs.onPrimaryContainer,
+    )
 
     Column(
         modifier = Modifier
@@ -326,103 +371,185 @@ private fun TopControlBar(
             .displayCutoutPadding()
             .border(width = 0.5.dp, color = cs.outlineVariant),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onOpenSettings) {
-                Icon(Icons.Default.Menu, contentDescription = "Menu", tint = cs.onSurface)
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = state.profileName,
-                    color = cs.onSurface,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(
-                                when {
-                                    state.error != null -> cs.error
-                                    state.paused || !state.booted -> Color(0xFFEAB308)
-                                    else -> Color(0xFF22C55E)
-                                }
-                            )
-                    )
+        if (isLandscape) {
+            // Single compact row in landscape so maximum vertical height goes to the LCD & handheld pads.
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                IconButton(onClick = onOpenSettings, modifier = Modifier.size(38.dp)) {
+                    Icon(Icons.Default.Menu, contentDescription = "Menu", tint = cs.onSurface, modifier = Modifier.size(20.dp))
+                }
+                Column(modifier = Modifier.width(116.dp)) {
                     Text(
-                        text = "$chipLabel · ${if (state.paused) "Paused" else if (state.booted) "Running" else "Idle"}",
-                        color = cs.onSurfaceVariant,
-                        fontSize = 11.sp,
+                        text = state.profileName,
+                        color = cs.onSurface,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(Modifier.size(6.dp).background(statusDotColor, CircleShape))
+                        Text(
+                            text = "$chipLabel · ${if (state.paused) "Paused" else if (state.booted) "Run" else "Idle"}",
+                            color = cs.onSurfaceVariant,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilterChip(
+                        selected = state.layoutMode != NativeCore.LAYOUT_AUTO,
+                        onClick = onCycleLayout,
+                        label = { Text(layoutLabel, fontSize = 10.sp) },
+                        colors = chipColors,
+                        modifier = Modifier.height(30.dp),
+                    )
+                    FilterChip(
+                        selected = state.dpadOverrideQuarters != null,
+                        onClick = onCycleDpadRot,
+                        label = { Text(dpadLabel, fontSize = 10.sp) },
+                        colors = chipColors,
+                        modifier = Modifier.height(30.dp),
+                    )
+                    FilterChip(
+                        selected = state.screenQuarterTurns != 0,
+                        onClick = onCycleRotate,
+                        label = { Text("Rot: ${state.screenQuarterTurns * 90}°", fontSize = 10.sp) },
+                        colors = chipColors,
+                        modifier = Modifier.height(30.dp),
+                    )
+                    FilterChip(
+                        selected = state.hapticsEnabled,
+                        onClick = onToggleHaptics,
+                        label = { Text(if (state.hapticsEnabled) "Haptics: ON" else "Haptics: OFF", fontSize = 10.sp) },
+                        colors = chipColors,
+                        modifier = Modifier.height(30.dp),
+                    )
+                }
+                IconButton(onClick = onTogglePause, modifier = Modifier.size(38.dp)) {
+                    Icon(
+                        imageVector = if (state.paused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        contentDescription = if (state.paused) "Resume" else "Pause",
+                        tint = cs.onSurface,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                IconButton(onClick = onReset, modifier = Modifier.size(38.dp)) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Reset", tint = cs.onSurface, modifier = Modifier.size(20.dp))
+                }
+                // Top-right Portrait / Landscape toggle button.
+                IconButton(onClick = onToggleOrientation, modifier = Modifier.size(38.dp)) {
+                    Icon(
+                        imageVector = Icons.Default.StayCurrentPortrait,
+                        contentDescription = "Switch to Portrait",
+                        tint = cs.primary,
+                        modifier = Modifier.size(20.dp),
                     )
                 }
             }
-            IconButton(onClick = onTogglePause) {
-                Icon(
-                    imageVector = if (state.paused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                    contentDescription = if (state.paused) "Resume" else "Pause",
-                    tint = cs.onSurface,
-                )
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onOpenSettings) {
+                    Icon(Icons.Default.Menu, contentDescription = "Menu", tint = cs.onSurface)
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = state.profileName,
+                        color = cs.onSurface,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(Modifier.size(7.dp).background(statusDotColor, CircleShape))
+                        Text(
+                            text = "$chipLabel · ${if (state.paused) "Paused" else if (state.booted) "Running" else "Idle"}",
+                            color = cs.onSurfaceVariant,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+                IconButton(onClick = onTogglePause) {
+                    Icon(
+                        imageVector = if (state.paused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        contentDescription = if (state.paused) "Resume" else "Pause",
+                        tint = cs.onSurface,
+                    )
+                }
+                IconButton(onClick = onReset) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Reset", tint = cs.onSurface)
+                }
+                IconButton(onClick = onCycleRotate) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.RotateRight,
+                        contentDescription = "Rotate LCD",
+                        tint = cs.onSurface,
+                    )
+                }
+                // Top-right Portrait / Landscape toggle button.
+                IconButton(onClick = onToggleOrientation) {
+                    Icon(
+                        imageVector = Icons.Default.StayCurrentLandscape,
+                        contentDescription = "Switch to Landscape",
+                        tint = cs.primary,
+                    )
+                }
             }
-            IconButton(onClick = onReset) {
-                Icon(Icons.Default.Refresh, contentDescription = "Reset", tint = cs.onSurface)
-            }
-            IconButton(onClick = onCycleRotate) {
-                Icon(
-                    Icons.AutoMirrored.Filled.RotateRight,
-                    contentDescription = "Rotate LCD",
-                    tint = cs.onSurface,
-                )
-            }
-        }
 
-        // Scrollable compact toggle pills (Layout, D-Pad rotation, Rotate, Haptics).
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            val chipColors = FilterChipDefaults.filterChipColors(
-                containerColor = cs.surfaceVariant,
-                selectedContainerColor = cs.primaryContainer,
-                labelColor = cs.onSurfaceVariant,
-                selectedLabelColor = cs.onPrimaryContainer,
-            )
-            FilterChip(
-                selected = state.layoutMode != NativeCore.LAYOUT_AUTO,
-                onClick = onCycleLayout,
-                label = { Text(layoutLabel, fontSize = 11.sp) },
-                colors = chipColors,
-            )
-            FilterChip(
-                selected = state.dpadOverrideQuarters != null,
-                onClick = onCycleDpadRot,
-                label = { Text(dpadLabel, fontSize = 11.sp) },
-                colors = chipColors,
-            )
-            FilterChip(
-                selected = state.screenQuarterTurns != 0,
-                onClick = onCycleRotate,
-                label = { Text("Rot: ${state.screenQuarterTurns * 90}°", fontSize = 11.sp) },
-                colors = chipColors,
-            )
-            FilterChip(
-                selected = state.hapticsEnabled,
-                onClick = onToggleHaptics,
-                label = { Text(if (state.hapticsEnabled) "Haptics: ON" else "Haptics: OFF", fontSize = 11.sp) },
-                colors = chipColors,
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = state.layoutMode != NativeCore.LAYOUT_AUTO,
+                    onClick = onCycleLayout,
+                    label = { Text(layoutLabel, fontSize = 11.sp) },
+                    colors = chipColors,
+                )
+                FilterChip(
+                    selected = state.dpadOverrideQuarters != null,
+                    onClick = onCycleDpadRot,
+                    label = { Text(dpadLabel, fontSize = 11.sp) },
+                    colors = chipColors,
+                )
+                FilterChip(
+                    selected = state.screenQuarterTurns != 0,
+                    onClick = onCycleRotate,
+                    label = { Text("Rot: ${state.screenQuarterTurns * 90}°", fontSize = 11.sp) },
+                    colors = chipColors,
+                )
+                FilterChip(
+                    selected = state.hapticsEnabled,
+                    onClick = onToggleHaptics,
+                    label = { Text(if (state.hapticsEnabled) "Haptics: ON" else "Haptics: OFF", fontSize = 11.sp) },
+                    colors = chipColors,
+                )
+            }
         }
     }
 }
@@ -446,9 +573,8 @@ private fun LcdDisplay(
     Box(
         modifier = Modifier
             .aspectRatio(aspect.coerceIn(0.4f, 2.5f))
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color.Black)
-            .border(2.dp, cs.outlineVariant, RoundedCornerShape(12.dp))
+            .background(Color.Black, LcdFrameShape)
+            .border(2.dp, cs.outlineVariant, LcdFrameShape)
             .padding(2.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -486,31 +612,34 @@ private fun LcdDisplay(
 @Composable
 private fun TelemetryStrip(
     state: EmulatorUiState,
+    compact: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
+    val fontSize = if (compact) 9.5.sp else 11.sp
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(cs.surfaceContainerLow)
-            .border(0.5.dp, cs.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .background(cs.surfaceContainerLow, TelemetryShape)
+            .padding(horizontal = if (compact) 8.dp else 12.dp, vertical = if (compact) 3.dp else 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = "${"%.1f".format(state.mips)} MIPS  ·  ${"%.0f".format(state.fps)} FPS",
+            text = "${"%.1f".format(state.mips)} MIPS · ${"%.0f".format(state.fps)} FPS",
             color = cs.onSurfaceVariant,
             fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp,
+            fontSize = fontSize,
+            maxLines = 1,
         )
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(6.dp))
         Text(
-            text = "PC 0x${state.pc.toString(16).uppercase().padStart(8, '0')}  ·  KEY 0x${state.activeKeyByte.toString(16).uppercase().padStart(2, '0')}",
+            text = "PC ${state.pc.toString(16).uppercase().padStart(8, '0')} · K ${state.activeKeyByte.toString(16).uppercase().padStart(2, '0')}",
             color = cs.onSurfaceVariant.copy(alpha = 0.85f),
             fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp,
+            fontSize = fontSize,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

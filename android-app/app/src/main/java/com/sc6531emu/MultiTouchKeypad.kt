@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -19,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -27,7 +30,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -35,6 +37,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
@@ -101,20 +104,201 @@ private val EndTint = Color(0xFF532429)
 private val EndText = Color(0xFFF9B8B4)
 private val EndBorder = Color(0xFF833B42)
 
+private val DigitRows = listOf(
+    listOf(
+        Triple("1", " ", ScCodes.DIGIT_1),
+        Triple("2", "ABC", ScCodes.DIGIT_2),
+        Triple("3", "DEF", ScCodes.DIGIT_3),
+    ),
+    listOf(
+        Triple("4", "GHI", ScCodes.DIGIT_4),
+        Triple("5", "JKL", ScCodes.DIGIT_5),
+        Triple("6", "MNO", ScCodes.DIGIT_6),
+    ),
+    listOf(
+        Triple("7", "PQRS", ScCodes.DIGIT_7),
+        Triple("8", "TUV", ScCodes.DIGIT_8),
+        Triple("9", "WXYZ", ScCodes.DIGIT_9),
+    ),
+    listOf(
+        Triple("*", " ", ScCodes.STAR),
+        Triple("0", "+", ScCodes.DIGIT_0),
+        Triple("#", " ", ScCodes.HASH),
+    ),
+)
+
 /**
- * Tactile, true multi-touch keypad driven by a SINGLE [pointerInput] modifier over the
- * entire keypad container (no per-button `clickable`). Supports:
- * - Simultaneous multi-finger holds (e.g., D-pad + Fire/OK/Softkey)
- * - Sliding a thumb across keys (releases old `hwCode`, presses new `hwCode`)
- * - Full latch release on `ACTION_CANCEL`, `ON_PAUSE`/`ON_STOP`, or disposal
- * - Dynamic Material You colors + proportional height/font scaling from split ratio
+ * Shared multi-touch state tracker spanning one or more keypad zones (e.g. left D-pad column
+ * and right numpad column in landscape). Each zone owns its own active-pointer map so an
+ * `ACTION_CANCEL` on one thumb never clobbers a simultaneous hold on the opposite side.
  */
+@Stable
+class SharedMultiTouchState {
+    private val zonePointers = mutableMapOf<String, MutableMap<PointerId, Int>>()
+    val heldCodes = mutableStateMapOf<Int, Boolean>()
+
+    fun updatePointer(
+        zone: String,
+        pointerId: PointerId,
+        hwCode: Int?,
+        onRawKey: (Int, Boolean) -> Unit,
+        hapticsEnabled: Boolean,
+        haptics: HapticFeedback,
+    ) {
+        val map = zonePointers.getOrPut(zone) { mutableMapOf() }
+        if (hwCode != null) map[pointerId] = hwCode else map.remove(pointerId)
+        sync(onRawKey, hapticsEnabled, haptics)
+    }
+
+    fun removePointer(
+        zone: String,
+        pointerId: PointerId,
+        onRawKey: (Int, Boolean) -> Unit,
+        hapticsEnabled: Boolean,
+        haptics: HapticFeedback,
+    ) {
+        zonePointers[zone]?.remove(pointerId)
+        sync(onRawKey, hapticsEnabled, haptics)
+    }
+
+    fun clearZone(
+        zone: String,
+        onRawKey: (Int, Boolean) -> Unit,
+        hapticsEnabled: Boolean,
+        haptics: HapticFeedback,
+    ) {
+        zonePointers[zone]?.clear()
+        sync(onRawKey, hapticsEnabled, haptics)
+    }
+
+    fun releaseAll(onRawKey: (Int, Boolean) -> Unit, onReleaseAll: () -> Unit) {
+        val prev = heldCodes.keys.toList()
+        zonePointers.values.forEach { it.clear() }
+        heldCodes.clear()
+        prev.forEach { onRawKey(it, false) }
+        onReleaseAll()
+    }
+
+    private fun sync(
+        onRawKey: (Int, Boolean) -> Unit,
+        hapticsEnabled: Boolean,
+        haptics: HapticFeedback,
+    ) {
+        val activeSet = buildSet {
+            for (m in zonePointers.values) addAll(m.values)
+        }
+        val toRelease = heldCodes.keys.filter { it !in activeSet }
+        for (code in toRelease) {
+            heldCodes.remove(code)
+            onRawKey(code, false)
+        }
+        for (code in activeSet) {
+            if (heldCodes[code] != true) {
+                heldCodes[code] = true
+                onRawKey(code, true)
+                if (hapticsEnabled) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun rememberSharedMultiTouchState(
+    keymap: KeymapData,
+    dpadQuarterTurns: Int,
+    onRawKey: (hwCode: Int, pressed: Boolean) -> Unit,
+    onReleaseAll: () -> Unit,
+): SharedMultiTouchState {
+    val state = remember(keymap, dpadQuarterTurns) { SharedMultiTouchState() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val onRawKeyLatest by rememberUpdatedState(onRawKey)
+    val onReleaseAllLatest by rememberUpdatedState(onReleaseAll)
+
+    DisposableEffect(lifecycleOwner, state) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                state.releaseAll(onRawKeyLatest, onReleaseAllLatest)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            state.releaseAll(onRawKeyLatest, onReleaseAllLatest)
+        }
+    }
+    return state
+}
+
+private fun Modifier.multiTouchZone(
+    zoneId: String,
+    state: SharedMultiTouchState,
+    hitboxes: Map<Int, Rect>,
+    containerOriginProvider: () -> Offset,
+    keymap: KeymapData,
+    dpadQuarterTurns: Int,
+    hapticsEnabledProvider: () -> Boolean,
+    haptics: HapticFeedback,
+    onRawKeyProvider: () -> (Int, Boolean) -> Unit,
+): Modifier = this.pointerInput(zoneId, state, keymap, dpadQuarterTurns) {
+    fun hitTest(localPos: Offset): Int? {
+        val rootPos = containerOriginProvider() + localPos
+        for ((hwCode, rect) in hitboxes) {
+            if (rect.contains(rootPos)) return hwCode
+        }
+        return null
+    }
+
+    awaitEachGesture {
+        try {
+            while (true) {
+                val event = awaitPointerEvent()
+                var anyPressed = false
+                for (change in event.changes) {
+                    if (change.pressed) {
+                        anyPressed = true
+                        state.updatePointer(
+                            zone = zoneId,
+                            pointerId = change.id,
+                            hwCode = hitTest(change.position),
+                            onRawKey = onRawKeyProvider(),
+                            hapticsEnabled = hapticsEnabledProvider(),
+                            haptics = haptics,
+                        )
+                    } else {
+                        state.removePointer(
+                            zone = zoneId,
+                            pointerId = change.id,
+                            onRawKey = onRawKeyProvider(),
+                            hapticsEnabled = hapticsEnabledProvider(),
+                            haptics = haptics,
+                        )
+                    }
+                    change.consume()
+                }
+                if (!anyPressed) break
+            }
+        } finally {
+            state.clearZone(
+                zone = zoneId,
+                onRawKey = onRawKeyProvider(),
+                hapticsEnabled = hapticsEnabledProvider(),
+                haptics = haptics,
+            )
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Portrait full-deck keypad                                                  */
+/* -------------------------------------------------------------------------- */
+
 @Composable
 fun MultiTouchKeypad(
     keymap: KeymapData,
     dpadQuarterTurns: Int,
     hapticsEnabled: Boolean,
-    compactLandscape: Boolean,
     onRawKey: (hwCode: Int, pressed: Boolean) -> Unit,
     onReleaseAll: () -> Unit,
     modifier: Modifier = Modifier,
@@ -122,49 +306,20 @@ fun MultiTouchKeypad(
 ) {
     val cs = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-
     val onRawKeyLatest by rememberUpdatedState(onRawKey)
-    val onReleaseAllLatest by rememberUpdatedState(onReleaseAll)
     val hapticsLatest by rememberUpdatedState(hapticsEnabled)
+    val touchState = rememberSharedMultiTouchState(keymap, dpadQuarterTurns, onRawKey, onReleaseAll)
 
-    // Root-relative hitboxes updated whenever layout changes.
-    val hitboxes = remember { mutableStateMapOf<Int, Rect>() }
+    val hitboxes = remember(keymap, dpadQuarterTurns) { mutableStateMapOf<Int, Rect>() }
     var containerOrigin by remember { mutableStateOf(Offset.Zero) }
-    val activePointers = remember { mutableStateMapOf<PointerId, Int>() }
-    val heldCodes = remember { mutableStateMapOf<Int, Boolean>() }
-
-    fun releaseAllLocalAndNative() {
-        val prev = activePointers.values.toSet() + heldCodes.keys
-        activePointers.clear()
-        heldCodes.clear()
-        prev.forEach { onRawKeyLatest(it, false) }
-        onReleaseAllLatest()
-    }
-
-    // Clear latched keys on lifecycle pause/stop or composable disposal.
-    DisposableEffect(lifecycleOwner, keymap) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-                releaseAllLocalAndNative()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            releaseAllLocalAndNative()
-        }
-    }
 
     fun hwFor(sc: Int): Int? = keymap.hwCodeForSc(sc)
     fun hwDpad(sc: Int): Int? = keymap.hwCodeForSc(rotateDpadSc(dpadQuarterTurns, sc))
 
-    // Scale row heights, gaps, and typography proportionally when portrait split allocates height.
-    val basePadV = if (compactLandscape) 8.dp else 12.dp
-    val basePadH = if (compactLandscape) 9.dp else 12.dp
-    val baseGap = if (compactLandscape) 6.dp else 8.dp
+    val basePadV = 12.dp
+    val basePadH = 12.dp
+    val baseGap = 8.dp
     val scale = if (allocatedHeight != null) {
-        // Default portrait total height ≈ 435dp.
         ((allocatedHeight.value - 24f) / 412f).coerceIn(0.62f, 1.48f)
     } else {
         1f
@@ -174,22 +329,19 @@ fun MultiTouchKeypad(
     val innerGap = (gap.value - 1.5f).coerceAtLeast(4f).dp
     val sectionSpacer = (4f * scale.coerceIn(0.5f, 1.4f)).dp
 
-    // Exact height math so 3 D-pad rows + 4 numeric rows fit comfortably inside allocatedHeight.
     val (softH, dpadH, numH) = if (allocatedHeight != null) {
         val usable = (allocatedHeight - basePadV * 2 - gap * 4 - innerGap * 2 - sectionSpacer).coerceAtLeast(220.dp)
-        // Proportions: D-pad area (3 rows) = 3 * 0.92 = 2.76, softkeys (2 rows) = 2 * 1.38 = 2.76, numpad (4 rows) = 4 * 1.0 = 4.0
         val unit = usable / 6.76f
         val d = (unit * 0.92f).coerceIn(30.dp, 76.dp)
         val s = ((d * 3f + innerGap * 2f - gap) / 2f).coerceIn(40.dp, 110.dp)
         val n = (unit * 1.0f).coerceIn(32.dp, 78.dp)
         Triple(s, d, n)
     } else {
-        if (compactLandscape) Triple(48.dp, 46.dp, 46.dp)
-        else Triple(56.dp, 54.dp, 52.dp)
+        Triple(56.dp, 54.dp, 52.dp)
     }
 
-    val primaryFontSp = (if (compactLandscape) 17f else 19f) * scale.coerceIn(0.80f, 1.30f)
-    val labelFontSp = (if (compactLandscape) 11f else 12f) * scale.coerceIn(0.82f, 1.22f)
+    val primaryFontSp = 19f * scale.coerceIn(0.80f, 1.30f)
+    val labelFontSp = 12f * scale.coerceIn(0.82f, 1.22f)
     val subFontSp = (9f * scale.coerceIn(0.80f, 1.20f)).sp
     val cornerRadius = (14f * scale.coerceIn(0.85f, 1.15f)).dp
 
@@ -204,111 +356,35 @@ fun MultiTouchKeypad(
     val right = hwDpad(ScCodes.RIGHT)?.let { KeypadButtonSpec("right", "▶", null, it, KeyCapStyle.SOFT) }
     val ok = hwFor(ScCodes.OK)?.let { KeypadButtonSpec("ok", "OK", null, it, KeyCapStyle.OK) }
 
-    val digitRows = listOf(
-        listOf(
-            Triple("1", " ", ScCodes.DIGIT_1),
-            Triple("2", "ABC", ScCodes.DIGIT_2),
-            Triple("3", "DEF", ScCodes.DIGIT_3),
-        ),
-        listOf(
-            Triple("4", "GHI", ScCodes.DIGIT_4),
-            Triple("5", "JKL", ScCodes.DIGIT_5),
-            Triple("6", "MNO", ScCodes.DIGIT_6),
-        ),
-        listOf(
-            Triple("7", "PQRS", ScCodes.DIGIT_7),
-            Triple("8", "TUV", ScCodes.DIGIT_8),
-            Triple("9", "WXYZ", ScCodes.DIGIT_9),
-        ),
-        listOf(
-            Triple("*", " ", ScCodes.STAR),
-            Triple("0", "+", ScCodes.DIGIT_0),
-            Triple("#", " ", ScCodes.HASH),
-        ),
-    )
-
     val deckShape = RoundedCornerShape(20.dp)
 
     Column(
         modifier = modifier
-            .clip(deckShape)
             .background(
                 Brush.verticalGradient(
                     listOf(
                         lerp(cs.surfaceContainer, cs.surfaceContainerHigh, 0.35f),
                         cs.surfaceContainerLow,
                     )
-                )
+                ),
+                deckShape,
             )
             .border(1.dp, cs.outlineVariant.copy(alpha = 0.85f), deckShape)
             .padding(horizontal = basePadH, vertical = basePadV)
-            .onGloballyPositioned { coords ->
-                containerOrigin = coords.boundsInRoot().topLeft
-            }
-            // Single multi-touch gesture handler covering EVERY key in this container.
-            .pointerInput(keymap, dpadQuarterTurns) {
-                fun hitTest(localPos: Offset): Int? {
-                    val rootPos = containerOrigin + localPos
-                    for ((hwCode, rect) in hitboxes) {
-                        if (rect.contains(rootPos)) return hwCode
-                    }
-                    return null
-                }
-
-                fun syncHeldMap() {
-                    val activeSet = activePointers.values.toSet()
-                    val toRelease = heldCodes.keys.filter { it !in activeSet }
-                    for (code in toRelease) {
-                        heldCodes.remove(code)
-                        onRawKeyLatest(code, false)
-                    }
-                    for (code in activeSet) {
-                        if (heldCodes[code] != true) {
-                            heldCodes[code] = true
-                            onRawKeyLatest(code, true)
-                            if (hapticsLatest) {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            }
-                        }
-                    }
-                }
-
-                awaitEachGesture {
-                    try {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            var anyPressed = false
-                            for (change in event.changes) {
-                                if (change.pressed) {
-                                    anyPressed = true
-                                    val hit = hitTest(change.position)
-                                    if (hit != null) {
-                                        activePointers[change.id] = hit
-                                    } else {
-                                        activePointers.remove(change.id)
-                                    }
-                                } else {
-                                    activePointers.remove(change.id)
-                                }
-                                change.consume()
-                            }
-                            syncHeldMap()
-                            if (!anyPressed) break
-                        }
-                    } finally {
-                        // Guarantees no stuck keys on ACTION_CANCEL or gesture interruption.
-                        if (activePointers.isNotEmpty() || heldCodes.isNotEmpty()) {
-                            activePointers.clear()
-                            val toRelease = heldCodes.keys.toList()
-                            heldCodes.clear()
-                            toRelease.forEach { onRawKeyLatest(it, false) }
-                        }
-                    }
-                }
-            },
+            .onGloballyPositioned { coords -> containerOrigin = coords.boundsInRoot().topLeft }
+            .multiTouchZone(
+                zoneId = "portrait",
+                state = touchState,
+                hitboxes = hitboxes,
+                containerOriginProvider = { containerOrigin },
+                keymap = keymap,
+                dpadQuarterTurns = dpadQuarterTurns,
+                hapticsEnabledProvider = { hapticsLatest },
+                haptics = haptics,
+                onRawKeyProvider = { onRawKeyLatest },
+            ),
         verticalArrangement = Arrangement.spacedBy(gap),
     ) {
-        // Softkeys + Call/End clustered cleanly around the chunky D-pad.
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(gap),
@@ -319,79 +395,48 @@ fun MultiTouchKeypad(
                 verticalArrangement = Arrangement.spacedBy(gap),
             ) {
                 lsoft?.let {
-                    KeypadCap(
-                        it, heldCodes[it.hwCode] == true, softH, cornerRadius,
-                        primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
-                    )
+                    KeypadCap(it, touchState.heldCodes[it.hwCode] == true, cornerRadius, primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes, Modifier.fillMaxWidth().height(softH))
                 }
                 call?.let {
-                    KeypadCap(
-                        it, heldCodes[it.hwCode] == true, softH, cornerRadius,
-                        primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
-                    )
+                    KeypadCap(it, touchState.heldCodes[it.hwCode] == true, cornerRadius, primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes, Modifier.fillMaxWidth().height(softH))
                 }
             }
 
-            // Center 3×3 cross D-pad + OK.
             Column(
                 modifier = Modifier.weight(1.7f),
                 verticalArrangement = Arrangement.spacedBy(innerGap),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(innerGap),
-                ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(innerGap)) {
                     Spacer(Modifier.weight(1f))
                     Box(Modifier.weight(1.25f)) {
                         up?.let {
-                            KeypadCap(
-                                it, heldCodes[it.hwCode] == true, dpadH, cornerRadius,
-                                primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
-                            )
+                            KeypadCap(it, touchState.heldCodes[it.hwCode] == true, cornerRadius, primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes, Modifier.fillMaxWidth().height(dpadH))
                         }
                     }
                     Spacer(Modifier.weight(1f))
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(innerGap),
-                ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(innerGap)) {
                     Box(Modifier.weight(1.1f)) {
                         left?.let {
-                            KeypadCap(
-                                it, heldCodes[it.hwCode] == true, dpadH, cornerRadius,
-                                primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
-                            )
+                            KeypadCap(it, touchState.heldCodes[it.hwCode] == true, cornerRadius, primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes, Modifier.fillMaxWidth().height(dpadH))
                         }
                     }
                     Box(Modifier.weight(1.25f)) {
                         ok?.let {
-                            KeypadCap(
-                                it, heldCodes[it.hwCode] == true, dpadH, cornerRadius + 2.dp,
-                                primaryFontSp.sp, (labelFontSp + 1f).sp, subFontSp, hitboxes,
-                            )
+                            KeypadCap(it, touchState.heldCodes[it.hwCode] == true, cornerRadius + 2.dp, primaryFontSp.sp, (labelFontSp + 1f).sp, subFontSp, hitboxes, Modifier.fillMaxWidth().height(dpadH))
                         }
                     }
                     Box(Modifier.weight(1.1f)) {
                         right?.let {
-                            KeypadCap(
-                                it, heldCodes[it.hwCode] == true, dpadH, cornerRadius,
-                                primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
-                            )
+                            KeypadCap(it, touchState.heldCodes[it.hwCode] == true, cornerRadius, primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes, Modifier.fillMaxWidth().height(dpadH))
                         }
                     }
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(innerGap),
-                ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(innerGap)) {
                     Spacer(Modifier.weight(1f))
                     Box(Modifier.weight(1.25f)) {
                         down?.let {
-                            KeypadCap(
-                                it, heldCodes[it.hwCode] == true, dpadH, cornerRadius,
-                                primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
-                            )
+                            KeypadCap(it, touchState.heldCodes[it.hwCode] == true, cornerRadius, primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes, Modifier.fillMaxWidth().height(dpadH))
                         }
                     }
                     Spacer(Modifier.weight(1f))
@@ -403,39 +448,29 @@ fun MultiTouchKeypad(
                 verticalArrangement = Arrangement.spacedBy(gap),
             ) {
                 rsoft?.let {
-                    KeypadCap(
-                        it, heldCodes[it.hwCode] == true, softH, cornerRadius,
-                        primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
-                    )
+                    KeypadCap(it, touchState.heldCodes[it.hwCode] == true, cornerRadius, primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes, Modifier.fillMaxWidth().height(softH))
                 }
-                KeypadCap(
-                    power, heldCodes[power.hwCode] == true, softH, cornerRadius,
-                    primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes,
-                )
+                KeypadCap(power, touchState.heldCodes[power.hwCode] == true, cornerRadius, primaryFontSp.sp, labelFontSp.sp, subFontSp, hitboxes, Modifier.fillMaxWidth().height(softH))
             }
         }
 
         Spacer(Modifier.height(sectionSpacer))
 
-        // Tactile 3×4 numeric grid.
-        for (row in digitRows) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(gap),
-            ) {
+        for (row in DigitRows) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
                 for ((digit, letters, sc) in row) {
                     val hw = hwFor(sc)
                     Box(Modifier.weight(1f)) {
                         if (hw != null) {
                             KeypadCap(
                                 spec = KeypadButtonSpec(digit, digit, letters, hw, KeyCapStyle.NORMAL),
-                                pressed = heldCodes[hw] == true,
-                                height = numH,
+                                pressed = touchState.heldCodes[hw] == true,
                                 cornerRadius = cornerRadius,
                                 digitFontSize = primaryFontSp.sp,
                                 labelFontSize = labelFontSp.sp,
                                 subFontSize = subFontSp,
                                 hitboxes = hitboxes,
+                                modifier = Modifier.fillMaxWidth().height(numH),
                             )
                         }
                     }
@@ -445,16 +480,248 @@ fun MultiTouchKeypad(
     }
 }
 
+/* -------------------------------------------------------------------------- */
+/* Landscape handheld LEFT column (D-pad + OK + LSOFT / RSOFT)                */
+/* -------------------------------------------------------------------------- */
+
+@Composable
+fun LandscapeLeftPad(
+    keymap: KeymapData,
+    dpadQuarterTurns: Int,
+    touchState: SharedMultiTouchState,
+    hapticsEnabled: Boolean,
+    onRawKey: (Int, Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val haptics = LocalHapticFeedback.current
+    val onRawKeyLatest by rememberUpdatedState(onRawKey)
+    val hapticsLatest by rememberUpdatedState(hapticsEnabled)
+
+    val hitboxes = remember(keymap, dpadQuarterTurns) { mutableStateMapOf<Int, Rect>() }
+    var containerOrigin by remember { mutableStateOf(Offset.Zero) }
+
+    fun hwFor(sc: Int): Int? = keymap.hwCodeForSc(sc)
+    fun hwDpad(sc: Int): Int? = keymap.hwCodeForSc(rotateDpadSc(dpadQuarterTurns, sc))
+
+    val up = hwDpad(ScCodes.UP)?.let { KeypadButtonSpec("up", "▲", null, it, KeyCapStyle.SOFT) }
+    val down = hwDpad(ScCodes.DOWN)?.let { KeypadButtonSpec("down", "▼", null, it, KeyCapStyle.SOFT) }
+    val left = hwDpad(ScCodes.LEFT)?.let { KeypadButtonSpec("left", "◀", null, it, KeyCapStyle.SOFT) }
+    val right = hwDpad(ScCodes.RIGHT)?.let { KeypadButtonSpec("right", "▶", null, it, KeyCapStyle.SOFT) }
+    val ok = hwFor(ScCodes.OK)?.let { KeypadButtonSpec("ok", "OK", null, it, KeyCapStyle.OK) }
+    val lsoft = hwFor(ScCodes.LSOFT)?.let { KeypadButtonSpec("ls", "MENU", "LSOFT", it, KeyCapStyle.SOFT) }
+    val rsoft = hwFor(ScCodes.RSOFT)?.let { KeypadButtonSpec("rs", "BACK", "RSOFT", it, KeyCapStyle.SOFT) }
+
+    val deckShape = RoundedCornerShape(18.dp)
+    val gap = 7.dp
+    val corner = 13.dp
+
+    Column(
+        modifier = modifier
+            .fillMaxHeight()
+            .background(
+                Brush.verticalGradient(
+                    listOf(lerp(cs.surfaceContainer, cs.surfaceContainerHigh, 0.35f), cs.surfaceContainerLow)
+                ),
+                deckShape,
+            )
+            .border(1.dp, cs.outlineVariant.copy(alpha = 0.8f), deckShape)
+            .padding(10.dp)
+            .onGloballyPositioned { coords -> containerOrigin = coords.boundsInRoot().topLeft }
+            .multiTouchZone(
+                zoneId = "landscape_left",
+                state = touchState,
+                hitboxes = hitboxes,
+                containerOriginProvider = { containerOrigin },
+                keymap = keymap,
+                dpadQuarterTurns = dpadQuarterTurns,
+                hapticsEnabledProvider = { hapticsLatest },
+                haptics = haptics,
+                onRawKeyProvider = { onRawKeyLatest },
+            ),
+        verticalArrangement = Arrangement.spacedBy(gap),
+    ) {
+        // Sculpted 3×3 D-pad + OK cross filling most of the left deck.
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(3.15f),
+            verticalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                Spacer(Modifier.weight(1f))
+                Box(Modifier.weight(1.2f).fillMaxHeight()) {
+                    up?.let {
+                        KeypadCap(it, touchState.heldCodes[it.hwCode] == true, corner, 18.sp, 12.sp, 9.sp, hitboxes, Modifier.fillMaxSize())
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+            }
+            Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                Box(Modifier.weight(1f).fillMaxHeight()) {
+                    left?.let {
+                        KeypadCap(it, touchState.heldCodes[it.hwCode] == true, corner, 18.sp, 12.sp, 9.sp, hitboxes, Modifier.fillMaxSize())
+                    }
+                }
+                Box(Modifier.weight(1.2f).fillMaxHeight()) {
+                    ok?.let {
+                        KeypadCap(it, touchState.heldCodes[it.hwCode] == true, corner + 2.dp, 18.sp, 13.sp, 9.sp, hitboxes, Modifier.fillMaxSize())
+                    }
+                }
+                Box(Modifier.weight(1f).fillMaxHeight()) {
+                    right?.let {
+                        KeypadCap(it, touchState.heldCodes[it.hwCode] == true, corner, 18.sp, 12.sp, 9.sp, hitboxes, Modifier.fillMaxSize())
+                    }
+                }
+            }
+            Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                Spacer(Modifier.weight(1f))
+                Box(Modifier.weight(1.2f).fillMaxHeight()) {
+                    down?.let {
+                        KeypadCap(it, touchState.heldCodes[it.hwCode] == true, corner, 18.sp, 12.sp, 9.sp, hitboxes, Modifier.fillMaxSize())
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+            }
+        }
+
+        // LSOFT (MENU) and RSOFT (BACK) side-by-side underneath the D-pad.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(0.95f),
+            horizontalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                lsoft?.let {
+                    KeypadCap(it, touchState.heldCodes[it.hwCode] == true, corner, 16.sp, 11.sp, 8.5.sp, hitboxes, Modifier.fillMaxSize())
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                rsoft?.let {
+                    KeypadCap(it, touchState.heldCodes[it.hwCode] == true, corner, 16.sp, 11.sp, 8.5.sp, hitboxes, Modifier.fillMaxSize())
+                }
+            }
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Landscape handheld RIGHT column (CALL / END + 3×4 numeric grid)            */
+/* -------------------------------------------------------------------------- */
+
+@Composable
+fun LandscapeRightPad(
+    keymap: KeymapData,
+    dpadQuarterTurns: Int,
+    touchState: SharedMultiTouchState,
+    hapticsEnabled: Boolean,
+    onRawKey: (Int, Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val haptics = LocalHapticFeedback.current
+    val onRawKeyLatest by rememberUpdatedState(onRawKey)
+    val hapticsLatest by rememberUpdatedState(hapticsEnabled)
+
+    val hitboxes = remember(keymap, dpadQuarterTurns) { mutableStateMapOf<Int, Rect>() }
+    var containerOrigin by remember { mutableStateOf(Offset.Zero) }
+
+    fun hwFor(sc: Int): Int? = keymap.hwCodeForSc(sc)
+
+    val call = hwFor(ScCodes.CALL)?.let { KeypadButtonSpec("call", "CALL", null, it, KeyCapStyle.CALL) }
+    val power = KeypadButtonSpec("end", "END", "PWR", NativeCore.KEY_POWER, KeyCapStyle.END)
+
+    val deckShape = RoundedCornerShape(18.dp)
+    val gap = 6.dp
+    val corner = 12.dp
+
+    Column(
+        modifier = modifier
+            .fillMaxHeight()
+            .background(
+                Brush.verticalGradient(
+                    listOf(lerp(cs.surfaceContainer, cs.surfaceContainerHigh, 0.35f), cs.surfaceContainerLow)
+                ),
+                deckShape,
+            )
+            .border(1.dp, cs.outlineVariant.copy(alpha = 0.8f), deckShape)
+            .padding(10.dp)
+            .onGloballyPositioned { coords -> containerOrigin = coords.boundsInRoot().topLeft }
+            .multiTouchZone(
+                zoneId = "landscape_right",
+                state = touchState,
+                hitboxes = hitboxes,
+                containerOriginProvider = { containerOrigin },
+                keymap = keymap,
+                dpadQuarterTurns = dpadQuarterTurns,
+                hapticsEnabledProvider = { hapticsLatest },
+                haptics = haptics,
+                onRawKeyProvider = { onRawKeyLatest },
+            ),
+        verticalArrangement = Arrangement.spacedBy(gap),
+    ) {
+        // CALL / END side-by-side at top of the right deck for comfortable thumb reach.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(0.95f),
+            horizontalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                call?.let {
+                    KeypadCap(it, touchState.heldCodes[it.hwCode] == true, corner, 15.sp, 11.sp, 8.sp, hitboxes, Modifier.fillMaxSize())
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                KeypadCap(power, touchState.heldCodes[power.hwCode] == true, corner, 15.sp, 11.sp, 8.sp, hitboxes, Modifier.fillMaxSize())
+            }
+        }
+
+        // Full 3×4 numeric grid evenly scaled to fill the remaining height.
+        for (row in DigitRows) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                for ((digit, letters, sc) in row) {
+                    val hw = hwFor(sc)
+                    Box(Modifier.weight(1f).fillMaxHeight()) {
+                        if (hw != null) {
+                            KeypadCap(
+                                spec = KeypadButtonSpec(digit, digit, letters, hw, KeyCapStyle.NORMAL),
+                                pressed = touchState.heldCodes[hw] == true,
+                                cornerRadius = corner,
+                                digitFontSize = 17.sp,
+                                labelFontSize = 11.sp,
+                                subFontSize = 8.sp,
+                                hitboxes = hitboxes,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Shared tactile Material You keycap                                         */
+/* -------------------------------------------------------------------------- */
+
 @Composable
 private fun KeypadCap(
     spec: KeypadButtonSpec,
     pressed: Boolean,
-    height: Dp,
     cornerRadius: Dp,
     digitFontSize: TextUnit,
     labelFontSize: TextUnit,
     subFontSize: TextUnit,
     hitboxes: MutableMap<Int, Rect>,
+    modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(cornerRadius)
@@ -516,16 +783,13 @@ private fun KeypadCap(
     val subColor = if (pressed) cs.onPrimary.copy(alpha = 0.82f) else baseSub
 
     Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(height)
-            .defaultMinSize(minWidth = 42.dp, minHeight = 30.dp)
+        modifier = modifier
+            .defaultMinSize(minWidth = 36.dp, minHeight = 30.dp)
             .graphicsLayer {
                 scaleX = pressScale
                 scaleY = pressScale
             }
-            .clip(shape)
-            .background(Brush.verticalGradient(listOf(topColor, bottomColor)))
+            .background(Brush.verticalGradient(listOf(topColor, bottomColor)), shape)
             // Crisp top-edge specular highlight for tactile hardware keycap feel.
             .drawWithContent {
                 drawContent()
@@ -552,7 +816,7 @@ private fun KeypadCap(
                 color = fgColor,
                 fontSize = if (spec.label.length == 1) digitFontSize else labelFontSize,
                 fontWeight = if (spec.style == KeyCapStyle.OK) FontWeight.Bold else FontWeight.SemiBold,
-                letterSpacing = if (spec.label.length == 1) 0.sp else 0.6.sp,
+                letterSpacing = if (spec.label.length == 1) 0.sp else 0.5.sp,
                 lineHeight = if (spec.label.length == 1) digitFontSize else labelFontSize,
             )
             if (spec.subLabel != null) {
@@ -561,7 +825,7 @@ private fun KeypadCap(
                     color = subColor,
                     fontSize = subFontSize,
                     fontWeight = FontWeight.Medium,
-                    letterSpacing = 0.5.sp,
+                    letterSpacing = 0.4.sp,
                     lineHeight = subFontSize,
                 )
             }
