@@ -1,0 +1,7 @@
+com.sc6531emu.legacy.app-pngs-0 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/build/generated/res/pngs/debug
+com.sc6531emu.legacy.app-resValues-1 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/build/generated/res/resValues/debug
+com.sc6531emu.legacy.app-packageDebugResources-2 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/build/intermediates/incremental/debug/packageDebugResources/merged.dir
+com.sc6531emu.legacy.app-packageDebugResources-3 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/build/intermediates/incremental/debug/packageDebugResources/stripped.dir
+com.sc6531emu.legacy.app-debug-4 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/build/intermediates/merged_res/debug/mergeDebugResources
+com.sc6531emu.legacy.app-debug-5 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/debug/res
+com.sc6531emu.legacy.app-main-6 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/res

@@ -1,0 +1,24 @@
+R_DEF: Internal format may change without notice
+local
+drawable ic_launcher_background
+drawable ic_launcher_foreground
+drawable ic_launcher_monochrome
+drawable key_call
+drawable key_end
+drawable key_normal
+drawable key_ok
+drawable key_pressed
+id btn_menu
+id btn_orient
+id btn_pause
+id btn_rotate
+id emu_surface
+id keypad_main
+id root_container
+id top_bar
+id tv_status
+id tv_telemetry
+layout activity_main
+mipmap ic_launcher
+mipmap ic_launcher_round
+style AppTheme

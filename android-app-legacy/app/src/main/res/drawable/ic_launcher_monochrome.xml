@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Blank QFN IC silhouette only (body + 6 pins per side) for Material You themed icons -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="
+            M32.8,24.5H35.2V29.5H32.8Z
+            M40.8,24.5H43.2V29.5H40.8Z
+            M48.8,24.5H51.2V29.5H48.8Z
+            M56.8,24.5H59.2V29.5H56.8Z
+            M64.8,24.5H67.2V29.5H64.8Z
+            M72.8,24.5H75.2V29.5H72.8Z
+            M32.8,78.5H35.2V83.5H32.8Z
+            M40.8,78.5H43.2V83.5H40.8Z
+            M48.8,78.5H51.2V83.5H48.8Z
+            M56.8,78.5H59.2V83.5H56.8Z
+            M64.8,78.5H67.2V83.5H64.8Z
+            M72.8,78.5H75.2V83.5H72.8Z
+            M24.5,32.8H29.5V35.2H24.5Z
+            M24.5,40.8H29.5V43.2H24.5Z
+            M24.5,48.8H29.5V51.2H24.5Z
+            M24.5,56.8H29.5V59.2H24.5Z
+            M24.5,64.8H29.5V67.2H24.5Z
+            M24.5,72.8H29.5V75.2H24.5Z
+            M78.5,32.8H83.5V35.2H78.5Z
+            M78.5,40.8H83.5V43.2H78.5Z
+            M78.5,48.8H83.5V51.2H78.5Z
+            M78.5,56.8H83.5V59.2H78.5Z
+            M78.5,64.8H83.5V67.2H78.5Z
+            M78.5,72.8H83.5V75.2H78.5Z
+            M33,29H75A4,4 0 0,1 79,33V75A4,4 0 0,1 75,79H33A4,4 0 0,1 29,75V33A4,4 0 0,1 33,29Z" />
+</vector>

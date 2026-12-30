@@ -9,7 +9,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.sc6531emu"
+        applicationId = "com.amorphn.sc6531emu"
         minSdk = 26
         targetSdk = 35
         versionCode = 1

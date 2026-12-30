@@ -1,0 +1,57 @@
+1<?xml version="1.0" encoding="utf-8"?>
+2<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+3    package="com.sc6531emu.legacy"
+4    android:versionCode="1"
+5    android:versionName="0.1.0-legacy" >
+6
+7    <uses-sdk
+8        android:minSdkVersion="19"
+9        android:targetSdkVersion="36" />
+10
+11    <uses-permission
+11-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:4:5-6:38
+12        android:name="android.permission.READ_EXTERNAL_STORAGE"
+12-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:5:9-64
+13        android:maxSdkVersion="32" />
+13-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:6:9-35
+14
+15    <application
+15-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:8:5-25:19
+16        android:allowBackup="true"
+16-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:9:9-35
+17        android:debuggable="true"
+18        android:extractNativeLibs="false"
+19        android:icon="@mipmap/ic_launcher"
+19-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:10:9-43
+20        android:label="SC6531 Legacy"
+20-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:11:9-38
+21        android:roundIcon="@mipmap/ic_launcher_round"
+21-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:12:9-54
+22        android:supportsRtl="false"
+22-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:13:9-36
+23        android:theme="@style/AppTheme" >
+23-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:14:9-40
+24        <activity
+24-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:15:9-24:20
+25            android:name="com.sc6531emu.legacy.MainActivity"
+25-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:16:13-41
+26            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
+26-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:17:13-106
+27            android:exported="true"
+27-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:18:13-36
+28            android:windowSoftInputMode="adjustResize" >
+28-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:19:13-55
+29            <intent-filter>
+29-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:20:13-23:29
+30                <action android:name="android.intent.action.MAIN" />
+30-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:21:17-69
+30-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:21:25-66
+31
+32                <category android:name="android.intent.category.LAUNCHER" />
+32-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:22:17-77
+32-->/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/AndroidManifest.xml:22:27-74
+33            </intent-filter>
+34        </activity>
+35    </application>
+36
+37</manifest>

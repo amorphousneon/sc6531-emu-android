@@ -1,0 +1,197 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root_container"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#101318"
+    android:orientation="vertical">
+
+    <!-- Compact top control bar -->
+    <LinearLayout
+        android:id="@+id/top_bar"
+        android:layout_width="match_parent"
+        android:layout_height="44dp"
+        android:background="#171A20"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingLeft="6dp"
+        android:paddingRight="6dp">
+
+        <Button
+            android:id="@+id/btn_menu"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:background="@drawable/key_normal"
+            android:minWidth="56dp"
+            android:paddingLeft="8dp"
+            android:paddingRight="8dp"
+            android:text="Menu"
+            android:textColor="#E6E9EF"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tv_status"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginLeft="8dp"
+            android:layout_marginRight="6dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:singleLine="true"
+            android:text="SC6531E · Idle"
+            android:textColor="#E6E9EF"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btn_pause"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_marginRight="4dp"
+            android:background="@drawable/key_normal"
+            android:minWidth="46dp"
+            android:paddingLeft="6dp"
+            android:paddingRight="6dp"
+            android:text="||"
+            android:textColor="#E6E9EF"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btn_rotate"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_marginRight="4dp"
+            android:background="@drawable/key_normal"
+            android:minWidth="42dp"
+            android:paddingLeft="6dp"
+            android:paddingRight="6dp"
+            android:text="Rot"
+            android:textColor="#E6E9EF"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btn_orient"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:background="@drawable/key_ok"
+            android:minWidth="48dp"
+            android:paddingLeft="6dp"
+            android:paddingRight="6dp"
+            android:text="Land"
+            android:textColor="#DBEAFE"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <!-- Emulated LCD surface -->
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:padding="6dp">
+
+        <com.sc6531emu.legacy.EmuSurfaceView
+            android:id="@+id/emu_surface"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_gravity="center" />
+    </FrameLayout>
+
+    <!-- Compact telemetry strip -->
+    <TextView
+        android:id="@+id/tv_telemetry"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#15181F"
+        android:paddingLeft="10dp"
+        android:paddingTop="3dp"
+        android:paddingRight="10dp"
+        android:paddingBottom="3dp"
+        android:singleLine="true"
+        android:text="0.0 MIPS · 0 FPS · PC 00000000"
+        android:textColor="#9AA5B6"
+        android:textSize="11sp"
+        android:typeface="monospace" />
+
+    <!-- Multi-touch portrait keypad -->
+    <com.sc6531emu.legacy.KeypadTouchLayout
+        android:id="@+id/keypad_main"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#15181F"
+        android:orientation="vertical"
+        android:padding="8dp">
+
+        <!-- Softkeys + D-pad/OK + Call/End -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginRight="4dp"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView android:tag="sc:08" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginBottom="4dp" android:background="@drawable/key_normal" android:gravity="center" android:text="MENU" android:textColor="#E6E9EF" android:textSize="12sp" android:textStyle="bold" />
+                <TextView android:tag="sc:01" android:layout_width="match_parent" android:layout_height="48dp" android:background="@drawable/key_call" android:gravity="center" android:text="CALL" android:textColor="#98F2BF" android:textSize="12sp" android:textStyle="bold" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1.7"
+                android:orientation="vertical">
+
+                <LinearLayout android:layout_width="match_parent" android:layout_height="34dp" android:orientation="horizontal">
+                    <View android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" />
+                    <TextView android:tag="dpad:04" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1.2" android:background="@drawable/key_normal" android:gravity="center" android:text="▲" android:textColor="#E6E9EF" android:textSize="14sp" />
+                    <View android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="34dp" android:layout_marginTop="2dp" android:layout_marginBottom="2dp" android:orientation="horizontal">
+                    <TextView android:tag="dpad:06" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="◀" android:textColor="#E6E9EF" android:textSize="14sp" />
+                    <TextView android:tag="sc:0D" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginLeft="2dp" android:layout_marginRight="2dp" android:layout_weight="1.2" android:background="@drawable/key_ok" android:gravity="center" android:text="OK" android:textColor="#FFFFFF" android:textSize="12sp" android:textStyle="bold" />
+                    <TextView android:tag="dpad:07" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="▶" android:textColor="#E6E9EF" android:textSize="14sp" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="34dp" android:orientation="horizontal">
+                    <View android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" />
+                    <TextView android:tag="dpad:05" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1.2" android:background="@drawable/key_normal" android:gravity="center" android:text="▼" android:textColor="#E6E9EF" android:textSize="14sp" />
+                    <View android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="4dp"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView android:tag="sc:09" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginBottom="4dp" android:background="@drawable/key_normal" android:gravity="center" android:text="BACK" android:textColor="#E6E9EF" android:textSize="12sp" android:textStyle="bold" />
+                <TextView android:tag="pwr:FE" android:layout_width="match_parent" android:layout_height="48dp" android:background="@drawable/key_end" android:gravity="center" android:text="END" android:textColor="#F9B8B4" android:textSize="12sp" android:textStyle="bold" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- 3×4 numeric grid -->
+        <LinearLayout android:layout_width="match_parent" android:layout_height="44dp" android:layout_marginTop="6dp" android:orientation="horizontal">
+            <TextView android:tag="sc:31" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginRight="3dp" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="1" android:textColor="#E6E9EF" android:textSize="16sp" android:textStyle="bold" />
+            <TextView android:tag="sc:32" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginLeft="2dp" android:layout_marginRight="2dp" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="2" android:textColor="#E6E9EF" android:textSize="16sp" android:textStyle="bold" />
+            <TextView android:tag="sc:33" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginLeft="3dp" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="3" android:textColor="#E6E9EF" android:textSize="16sp" android:textStyle="bold" />
+        </LinearLayout>
+        <LinearLayout android:layout_width="match_parent" android:layout_height="44dp" android:layout_marginTop="4dp" android:orientation="horizontal">
+            <TextView android:tag="sc:34" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginRight="3dp" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="4" android:textColor="#E6E9EF" android:textSize="16sp" android:textStyle="bold" />
+            <TextView android:tag="sc:35" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginLeft="2dp" android:layout_marginRight="2dp" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="5" android:textColor="#E6E9EF" android:textSize="16sp" android:textStyle="bold" />
+            <TextView android:tag="sc:36" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginLeft="3dp" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="6" android:textColor="#E6E9EF" android:textSize="16sp" android:textStyle="bold" />
+        </LinearLayout>
+        <LinearLayout android:layout_width="match_parent" android:layout_height="44dp" android:layout_marginTop="4dp" android:orientation="horizontal">
+            <TextView android:tag="sc:37" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginRight="3dp" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="7" android:textColor="#E6E9EF" android:textSize="16sp" android:textStyle="bold" />
+            <TextView android:tag="sc:38" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginLeft="2dp" android:layout_marginRight="2dp" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="8" android:textColor="#E6E9EF" android:textSize="16sp" android:textStyle="bold" />
+            <TextView android:tag="sc:39" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginLeft="3dp" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="9" android:textColor="#E6E9EF" android:textSize="16sp" android:textStyle="bold" />
+        </LinearLayout>
+        <LinearLayout android:layout_width="match_parent" android:layout_height="44dp" android:layout_marginTop="4dp" android:orientation="horizontal">
+            <TextView android:tag="sc:2A" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginRight="3dp" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="*" android:textColor="#E6E9EF" android:textSize="18sp" android:textStyle="bold" />
+            <TextView android:tag="sc:30" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginLeft="2dp" android:layout_marginRight="2dp" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="0" android:textColor="#E6E9EF" android:textSize="16sp" android:textStyle="bold" />
+            <TextView android:tag="sc:23" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginLeft="3dp" android:layout_weight="1" android:background="@drawable/key_normal" android:gravity="center" android:text="#" android:textColor="#E6E9EF" android:textSize="16sp" android:textStyle="bold" />
+        </LinearLayout>
+    </com.sc6531emu.legacy.KeypadTouchLayout>
+</LinearLayout>

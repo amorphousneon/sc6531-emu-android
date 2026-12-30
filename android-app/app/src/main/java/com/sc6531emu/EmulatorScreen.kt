@@ -14,15 +14,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -174,8 +176,8 @@ fun EmulatorScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .windowInsetsPadding(WindowInsets.safeDrawing)
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -232,11 +234,11 @@ fun EmulatorScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .navigationBarsPadding()
-                        .displayCutoutPadding()
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                        .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                        .padding(horizontal = 10.dp, vertical = 2.dp),
                 ) {
                     val totalHeight = maxHeight
-                    val available = (totalHeight - handleHeight - telemetryHeight - 8.dp).coerceAtLeast(240.dp)
+                    val available = (totalHeight - handleHeight - telemetryHeight - 4.dp).coerceAtLeast(240.dp)
                     val minLcdFrac = (130.dp.value / available.value).coerceIn(0.20f, 0.36f)
                     val maxLcdFrac = (1f - (250.dp.value / available.value)).coerceIn(0.42f, 0.68f)
                     val safeRatio = splitRatio.coerceIn(minLcdFrac, maxLcdFrac.coerceAtLeast(minLcdFrac))
@@ -252,8 +254,7 @@ fun EmulatorScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(lcdHeight)
-                                .padding(top = 4.dp, bottom = 2.dp),
+                                .height(lcdHeight),
                             contentAlignment = Alignment.Center,
                         ) {
                             LcdDisplay(bitmap, frameTick, state.screenQuarterTurns, state.fbWidth, state.fbHeight)
@@ -367,8 +368,14 @@ private fun TopControlBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(cs.surface)
-            .statusBarsPadding()
-            .displayCutoutPadding()
+            .let { mod ->
+                if (isLandscape) {
+                    // System bars are hidden in sticky immersive landscape; only protect horizontal cutouts.
+                    mod.windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                } else {
+                    mod.statusBarsPadding().displayCutoutPadding()
+                }
+            }
             .border(width = 0.5.dp, color = cs.outlineVariant),
     ) {
         if (isLandscape) {
@@ -564,47 +571,61 @@ private fun LcdDisplay(
 ) {
     val cs = MaterialTheme.colorScheme
     val rotated = (quarterTurns and 1) != 0
-    val aspect = if (rotated) {
+    val aspect = (if (rotated) {
         fbHeight.toFloat() / fbWidth.coerceAtLeast(1).toFloat()
     } else {
         fbWidth.toFloat() / fbHeight.coerceAtLeast(1).toFloat()
-    }
+    }).coerceIn(0.4f, 2.5f)
 
-    Box(
-        modifier = Modifier
-            .aspectRatio(aspect.coerceIn(0.4f, 2.5f))
-            .background(Color.Black, LcdFrameShape)
-            .border(2.dp, cs.outlineVariant, LcdFrameShape)
-            .padding(2.dp),
+    // Compute exact largest aspect-preserved box so zero dead vertical/horizontal gap remains.
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center,
     ) {
-        if (bitmap != null) {
-            val imageBitmap = bitmap.asImageBitmap()
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                rotate(degrees = (quarterTurns and 3) * 90f) {
-                    val dstSize = if (rotated) {
-                        IntSize(size.height.toInt(), size.width.toInt())
-                    } else {
-                        IntSize(size.width.toInt(), size.height.toInt())
-                    }
-                    val offset = IntOffset(
-                        ((size.width - dstSize.width) / 2f).toInt(),
-                        ((size.height - dstSize.height) / 2f).toInt(),
-                    )
-                    drawImage(
-                        image = imageBitmap,
-                        dstOffset = offset,
-                        dstSize = dstSize,
-                        filterQuality = FilterQuality.None, // Crisp nearest-neighbor scaling
-                    )
-                }
-            }
+        val fitWidth = if (maxHeight > 0.dp && maxWidth / maxHeight > aspect) {
+            maxHeight * aspect
         } else {
-            Text(
-                text = "Tap menu to select flash.bin",
-                color = cs.onSurfaceVariant,
-                fontSize = 12.sp,
-            )
+            maxWidth
+        }
+        val fitHeight = fitWidth / aspect
+
+        Box(
+            modifier = Modifier
+                .width(fitWidth)
+                .height(fitHeight)
+                .background(Color.Black, LcdFrameShape)
+                .border(2.dp, cs.outlineVariant, LcdFrameShape)
+                .padding(2.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (bitmap != null) {
+                val imageBitmap = bitmap.asImageBitmap()
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    rotate(degrees = (quarterTurns and 3) * 90f) {
+                        val dstSize = if (rotated) {
+                            IntSize(size.height.toInt(), size.width.toInt())
+                        } else {
+                            IntSize(size.width.toInt(), size.height.toInt())
+                        }
+                        val offset = IntOffset(
+                            ((size.width - dstSize.width) / 2f).toInt(),
+                            ((size.height - dstSize.height) / 2f).toInt(),
+                        )
+                        drawImage(
+                            image = imageBitmap,
+                            dstOffset = offset,
+                            dstSize = dstSize,
+                            filterQuality = FilterQuality.None, // Crisp nearest-neighbor scaling
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text = "Tap menu to select flash.bin",
+                    color = cs.onSurfaceVariant,
+                    fontSize = 12.sp,
+                )
+            }
         }
     }
 }

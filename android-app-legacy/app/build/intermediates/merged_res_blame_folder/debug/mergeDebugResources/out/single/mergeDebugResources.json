@@ -1,0 +1,138 @@
+[
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-xxhdpi_ic_launcher_background.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-xxhdpi/ic_launcher_background.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-hdpi_ic_launcher_foreground.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-hdpi/ic_launcher_foreground.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-anydpi-v21_ic_launcher_foreground.xml.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-anydpi-v21/ic_launcher_foreground.xml"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/mipmap-xhdpi_ic_launcher.png.flat",
+        "source": "com.sc6531emu.legacy.app-main-6:/mipmap-xhdpi/ic_launcher.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-mdpi_ic_launcher_foreground.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-mdpi/ic_launcher_foreground.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-xxxhdpi_ic_launcher_foreground.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-xxxhdpi/ic_launcher_foreground.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-xhdpi_ic_launcher_background.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-xhdpi/ic_launcher_background.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/mipmap-xxhdpi_ic_launcher.png.flat",
+        "source": "com.sc6531emu.legacy.app-main-6:/mipmap-xxhdpi/ic_launcher.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable_key_ok.xml.flat",
+        "source": "com.sc6531emu.legacy.app-main-6:/drawable/key_ok.xml"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-hdpi_ic_launcher_monochrome.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-hdpi/ic_launcher_monochrome.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-xxxhdpi_ic_launcher_monochrome.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-xxxhdpi/ic_launcher_monochrome.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-ldpi_ic_launcher_background.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-ldpi/ic_launcher_background.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-anydpi-v21_ic_launcher_background.xml.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-anydpi-v21/ic_launcher_background.xml"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-mdpi_ic_launcher_monochrome.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-mdpi/ic_launcher_monochrome.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable_key_normal.xml.flat",
+        "source": "com.sc6531emu.legacy.app-main-6:/drawable/key_normal.xml"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-mdpi_ic_launcher_background.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-mdpi/ic_launcher_background.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-anydpi-v21_ic_launcher_monochrome.xml.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-anydpi-v21/ic_launcher_monochrome.xml"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable_key_call.xml.flat",
+        "source": "com.sc6531emu.legacy.app-main-6:/drawable/key_call.xml"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-xxhdpi_ic_launcher_foreground.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-xxhdpi/ic_launcher_foreground.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/mipmap-anydpi-v26_ic_launcher_round.xml.flat",
+        "source": "com.sc6531emu.legacy.app-main-6:/mipmap-anydpi-v26/ic_launcher_round.xml"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/mipmap-mdpi_ic_launcher.png.flat",
+        "source": "com.sc6531emu.legacy.app-main-6:/mipmap-mdpi/ic_launcher.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-xxhdpi_ic_launcher_monochrome.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-xxhdpi/ic_launcher_monochrome.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable_key_pressed.xml.flat",
+        "source": "com.sc6531emu.legacy.app-main-6:/drawable/key_pressed.xml"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable_key_end.xml.flat",
+        "source": "com.sc6531emu.legacy.app-main-6:/drawable/key_end.xml"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-ldpi_ic_launcher_monochrome.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-ldpi/ic_launcher_monochrome.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-xhdpi_ic_launcher_monochrome.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-xhdpi/ic_launcher_monochrome.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-hdpi_ic_launcher_background.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-hdpi/ic_launcher_background.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/mipmap-anydpi-v26_ic_launcher.xml.flat",
+        "source": "com.sc6531emu.legacy.app-main-6:/mipmap-anydpi-v26/ic_launcher.xml"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-xhdpi_ic_launcher_foreground.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-xhdpi/ic_launcher_foreground.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-xxxhdpi_ic_launcher_background.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-xxxhdpi/ic_launcher_background.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/drawable-ldpi_ic_launcher_foreground.png.flat",
+        "source": "com.sc6531emu.legacy.app-pngs-0:/drawable-ldpi/ic_launcher_foreground.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/layout-land_activity_main.xml.flat",
+        "source": "com.sc6531emu.legacy.app-main-6:/layout-land/activity_main.xml"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/mipmap-hdpi_ic_launcher.png.flat",
+        "source": "com.sc6531emu.legacy.app-main-6:/mipmap-hdpi/ic_launcher.png"
+    },
+    {
+        "merged": "com.sc6531emu.legacy.app-debug-4:/layout_activity_main.xml.flat",
+        "source": "com.sc6531emu.legacy.app-main-6:/layout/activity_main.xml"
+    }
+]

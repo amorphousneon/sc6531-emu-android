@@ -4,7 +4,9 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -17,6 +19,9 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -36,6 +41,7 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
         )
+        applySystemUiForOrientation(resources.configuration.orientation)
         repo = ProfileRepository(this)
         nativeHandle = NativeCore.nativeCreate()
 
@@ -303,6 +309,12 @@ class MainActivity : ComponentActivity() {
                             NativeCore.nativeReleaseAllKeys(nativeHandle)
                             val currentlyLandscape =
                                 resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                            val targetOrientation = if (currentlyLandscape) {
+                                Configuration.ORIENTATION_PORTRAIT
+                            } else {
+                                Configuration.ORIENTATION_LANDSCAPE
+                            }
+                            applySystemUiForOrientation(targetOrientation)
                             requestedOrientation = if (currentlyLandscape) {
                                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                             } else {
@@ -338,6 +350,47 @@ class MainActivity : ComponentActivity() {
         }
         // Compose draws the single root background fill — drop the legacy window fill to avoid overdraw.
         window.setBackgroundDrawable(null)
+    }
+
+    private fun applySystemUiForOrientation(orientation: Int) {
+        val isLandscape = orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val lp = window.attributes
+            val mode = if (isLandscape) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+            }
+            if (lp.layoutInDisplayCutoutMode != mode) {
+                lp.layoutInDisplayCutoutMode = mode
+                window.attributes = lp
+            }
+        }
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (isLandscape) {
+            controller.hide(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars())
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applySystemUiForOrientation(resources.configuration.orientation)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applySystemUiForOrientation(resources.configuration.orientation)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applySystemUiForOrientation(newConfig.orientation)
     }
 
     override fun onPause() {

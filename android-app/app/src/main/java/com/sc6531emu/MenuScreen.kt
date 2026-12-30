@@ -1419,6 +1419,87 @@ private fun SdBuilderTabContent(
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var statusIsError by remember { mutableStateOf(false) }
     var exportSourceFile by remember { mutableStateOf<File?>(null) }
+    var extractSourceUri by remember { mutableStateOf<Uri?>(null) }
+    var extractSourceName by remember { mutableStateOf<String?>(null) }
+
+    val openImgLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            isBuilding = true
+            progressFrac = 0.05f
+            progressStage = "Opening existing .img…"
+            statusMsg = null
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        val srcName = repo.resolveDisplayName(uri) ?: "sd.img"
+                        val srcTmp = File(context.cacheDir, "sd_open_src.img")
+                        val extractDir = File(context.cacheDir, "sd_unpack")
+                        try {
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                srcTmp.outputStream().use { output -> input.copyTo(output, bufferSize = 32 * 1024) }
+                            } ?: error("Cannot open selected .img")
+                            val unpacked = Fat32Builder.unpackImage(srcTmp, extractDir) { stage, frac ->
+                                scope.launch(Dispatchers.Main) {
+                                    progressStage = stage
+                                    progressFrac = frac
+                                }
+                            }
+                            srcName to unpacked
+                        } finally {
+                            srcTmp.delete()
+                        }
+                    }
+                }.onSuccess { (srcName, unpacked) ->
+                    isBuilding = false
+                    staged = unpacked.entries
+                    currentDirId = null
+                    imageName = srcName.removeSuffix(".img").removeSuffix(".IMG").ifBlank { "fpdoom_sd" }
+                    volumeLabel = unpacked.volumeLabel
+                    if (unpacked.sizeMiB in listOf(32, 64, 128)) {
+                        useCustomSize = false
+                        selectedPresetMiB = unpacked.sizeMiB
+                    } else {
+                        useCustomSize = true
+                    }
+                    customSizeText = unpacked.sizeMiB.toString()
+                    val fileCount = unpacked.entries.count { !it.isDirectory }
+                    val kind = if (unpacked.isMbr) "MBR FAT32" else "Superfloppy FAT32"
+                    statusIsError = false
+                    statusMsg = "Opened $srcName ($kind, ${unpacked.sizeMiB} MiB, $fileCount files)"
+                }.onFailure {
+                    isBuilding = false
+                    statusIsError = true
+                    statusMsg = "Open .img failed: ${it.message}"
+                }
+            }
+        }
+    }
+
+    val extractEntryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { destUri ->
+        val srcUri = extractSourceUri
+        val srcName = extractSourceName ?: "file.bin"
+        extractSourceUri = null
+        extractSourceName = null
+        if (destUri != null && srcUri != null) {
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(srcUri)?.use { input ->
+                            context.contentResolver.openOutputStream(destUri)?.use { output ->
+                                input.copyTo(output, bufferSize = 32 * 1024)
+                            } ?: error("Cannot open destination")
+                        } ?: error("Cannot read staged file")
+                    }
+                }.onSuccess {
+                    statusIsError = false
+                    statusMsg = "Extracted $srcName"
+                }.onFailure {
+                    statusIsError = true
+                    statusMsg = "Extract failed: ${it.message}"
+                }
+            }
+        }
+    }
 
     val addFilesLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
@@ -1566,6 +1647,34 @@ private fun SdBuilderTabContent(
                         label = { Text("Custom", fontSize = 12.sp) },
                         colors = chipColors,
                     )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            staged = emptyList()
+                            currentDirId = null
+                            File(context.cacheDir, "sd_unpack").deleteRecursively()
+                            statusIsError = false
+                            statusMsg = "Started new empty image"
+                        },
+                        enabled = !isBuilding,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("New Image", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { openImgLauncher.launch(arrayOf("*/*")) },
+                        enabled = !isBuilding,
+                        modifier = Modifier.weight(1.25f),
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Open Existing .img…", fontSize = 12.sp, maxLines = 1)
+                    }
                 }
 
                 if (useCustomSize) {
@@ -1783,6 +1892,18 @@ private fun SdBuilderTabContent(
                         fontSize = 10.sp,
                         color = cs.onSurfaceVariant,
                     )
+                }
+                if (!entry.isDirectory && entry.sourceUri != null) {
+                    IconButton(
+                        onClick = {
+                            extractSourceUri = entry.sourceUri
+                            extractSourceName = entry.name
+                            extractEntryLauncher.launch(entry.name)
+                        },
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(Icons.Default.Upload, contentDescription = "Extract / Save File", modifier = Modifier.size(16.dp))
+                    }
                 }
                 IconButton(
                     onClick = {

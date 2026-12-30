@@ -648,4 +648,268 @@ object Fat32Builder {
         val second = (cal.get(Calendar.SECOND) / 2).coerceIn(0, 29)
         return (hour shl 11) or (minute shl 5) or second
     }
+
+    /* ---------------------------------------------------------------------- */
+    /* Read / Unpack existing MBR-partitioned or superfloppy FAT32 images     */
+    /* ---------------------------------------------------------------------- */
+
+    data class UnpackedImage(
+        val sizeMiB: Int,
+        val volumeLabel: String,
+        val isMbr: Boolean,
+        val entries: List<StagedEntry>,
+        val extractDir: File,
+    )
+
+    /**
+     * Parse an existing MBR-partitioned (type `0x0B`/`0x0C`) or superfloppy FAT32 `.img`
+     * and stream-extract all files into [extractDir] (keeping memory usage flat).
+     * Returned [StagedEntry] items reference extracted temp files via `Uri.fromFile(...)`.
+     */
+    fun unpackImage(
+        imageFile: File,
+        extractDir: File,
+        onProgress: (stage: String, fraction: Float) -> Unit,
+    ): UnpackedImage {
+        if (!imageFile.isFile) error("Image file not found: ${imageFile.name}")
+        if (extractDir.exists()) extractDir.deleteRecursively()
+        extractDir.mkdirs()
+
+        val sizeMiB = ((imageFile.length() + (1024L * 1024L - 1L)) / (1024L * 1024L))
+            .toInt()
+            .coerceIn(32, 2048)
+
+        RandomAccessFile(imageFile, "r").use { raf ->
+            val sec0 = ByteArray(SECTOR_SIZE)
+            raf.seek(0L)
+            raf.readFully(sec0)
+            val bb0 = ByteBuffer.wrap(sec0).order(ByteOrder.LITTLE_ENDIAN)
+
+            var partLba = 0L
+            var isMbr = false
+            val sig = bb0.getShort(510).toInt() and 0xFFFF
+            if (sig == 0xAA55) {
+                for (i in 0 until 4) {
+                    val off = 446 + i * 16
+                    val partType = sec0[off + 4].toInt() and 0xFF
+                    val lbaStart = bb0.getInt(off + 8).toLong() and 0xFFFF_FFFFL
+                    val lbaCount = bb0.getInt(off + 12).toLong() and 0xFFFF_FFFFL
+                    if ((partType == 0x0B || partType == 0x0C) && lbaStart > 0L && lbaCount > 0L) {
+                        partLba = lbaStart
+                        isMbr = true
+                        break
+                    }
+                }
+            }
+
+            val bpb = if (isMbr) {
+                ByteArray(SECTOR_SIZE).also {
+                    raf.seek(partLba * SECTOR_SIZE)
+                    raf.readFully(it)
+                }
+            } else {
+                sec0
+            }
+            val bpbBb = ByteBuffer.wrap(bpb).order(ByteOrder.LITTLE_ENDIAN)
+            val bytesPerSec = bpbBb.getShort(11).toInt() and 0xFFFF
+            val secPerClus = bpb[13].toInt() and 0xFF
+            val rsvdSecCnt = bpbBb.getShort(14).toInt() and 0xFFFF
+            val numFATs = bpb[16].toInt() and 0xFF
+            val fatSz16 = bpbBb.getShort(22).toInt() and 0xFFFF
+            val fatSz32 = bpbBb.getInt(36).toLong() and 0xFFFF_FFFFL
+            val rootClus = bpbBb.getInt(44).toLong() and 0xFFFF_FFFFL
+            val fsType = String(bpb, 82, 8, Charsets.US_ASCII)
+
+            if (bytesPerSec != 512 || secPerClus <= 0 || (secPerClus and (secPerClus - 1)) != 0 ||
+                numFATs <= 0 || fatSz16 != 0 || fatSz32 == 0L || rootClus < 2L
+            ) {
+                error("Not a valid FAT32 image (fs='$fsType', bps=$bytesPerSec, spc=$secPerClus)")
+            }
+
+            val volumeLabel = String(bpb, 71, 11, Charsets.US_ASCII).trim().ifBlank { "SC6531SD" }
+            val fat1Offset = (partLba + rsvdSecCnt.toLong()) * bytesPerSec.toLong()
+            val dataOffset = fat1Offset + (numFATs.toLong() * fatSz32) * bytesPerSec.toLong()
+            val clusterBytes = secPerClus * bytesPerSec
+            val fileLen = raf.length()
+            val ioBuf = ByteArray(32 * 1024)
+            val fatReadBuf = ByteArray(4)
+            val entries = mutableListOf<StagedEntry>()
+            var extractedFiles = 0
+
+            fun nextCluster(cluster: Int): Int {
+                val off = fat1Offset + cluster.toLong() * 4L
+                if (off < 0L || off + 4L > fileLen) return EOC
+                raf.seek(off)
+                raf.readFully(fatReadBuf)
+                return ByteBuffer.wrap(fatReadBuf).order(ByteOrder.LITTLE_ENDIAN).getInt(0) and 0x0FFF_FFFF
+            }
+
+            fun clusterChain(start: Int): List<Int> {
+                val chain = mutableListOf<Int>()
+                val visited = HashSet<Int>()
+                var cur = start and 0x0FFF_FFFF
+                while (cur in 2..0x0FFF_FFF7 && visited.add(cur)) {
+                    val cOff = dataOffset + (cur.toLong() - 2L) * clusterBytes.toLong()
+                    if (cOff < 0L || cOff + clusterBytes > fileLen) break
+                    chain.add(cur)
+                    cur = nextCluster(cur)
+                }
+                return chain
+            }
+
+            fun walkDir(dirCluster: Int, parentId: String?, hostDir: File) {
+                val chain = clusterChain(dirCluster)
+                val lfnParts = ArrayList<Pair<Int, String>>()
+                var lfnExpectedChecksum = -1
+                val entryBuf = ByteArray(32)
+
+                for (cluster in chain) {
+                    val cBuf = ByteArray(clusterBytes)
+                    raf.seek(dataOffset + (cluster.toLong() - 2L) * clusterBytes.toLong())
+                    raf.readFully(cBuf)
+
+                    var off = 0
+                    while (off + 32 <= clusterBytes) {
+                        System.arraycopy(cBuf, off, entryBuf, 0, 32)
+                        off += 32
+
+                        val first = entryBuf[0].toInt() and 0xFF
+                        if (first == 0x00) return // End of directory
+                        if (first == 0xE5) {
+                            lfnParts.clear()
+                            lfnExpectedChecksum = -1
+                            continue
+                        }
+
+                        val attr = entryBuf[11].toInt() and 0xFF
+                        if (attr == ATTR_LFN) {
+                            val seqByte = first
+                            val seq = seqByte and 0x3F
+                            val isStart = (seqByte and 0x40) != 0
+                            val csum = entryBuf[13].toInt() and 0xFF
+                            if (isStart) {
+                                lfnParts.clear()
+                                lfnExpectedChecksum = csum
+                            } else if (csum != lfnExpectedChecksum) {
+                                lfnParts.clear()
+                                lfnExpectedChecksum = -1
+                                continue
+                            }
+                            if (seq > 0) {
+                                lfnParts.add(seq to decodeLfnChunk(entryBuf))
+                            }
+                            continue
+                        }
+
+                        // Skip volume label entries.
+                        if ((attr and 0x08) != 0) {
+                            lfnParts.clear()
+                            lfnExpectedChecksum = -1
+                            continue
+                        }
+
+                        val short11 = entryBuf.copyOfRange(0, 11)
+                        val name = if (lfnParts.isNotEmpty() && lfnExpectedChecksum == lfnChecksum(short11)) {
+                            lfnParts.sortedBy { it.first }
+                                .joinToString("") { it.second }
+                                .trimEnd('\u0000', '\uFFFF')
+                                .ifBlank { decodeShortName(short11, entryBuf[12].toInt() and 0xFF) }
+                        } else {
+                            decodeShortName(short11, entryBuf[12].toInt() and 0xFF)
+                        }
+                        lfnParts.clear()
+                        lfnExpectedChecksum = -1
+
+                        if (name == "." || name == ".." || name.isBlank()) continue
+
+                        val eBb = ByteBuffer.wrap(entryBuf).order(ByteOrder.LITTLE_ENDIAN)
+                        val clusHi = eBb.getShort(20).toInt() and 0xFFFF
+                        val clusLo = eBb.getShort(26).toInt() and 0xFFFF
+                        val firstClus = (clusHi shl 16) or clusLo
+                        val fSize = eBb.getInt(28).toLong() and 0xFFFF_FFFFL
+
+                        val safeHostName = name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                        if ((attr and ATTR_DIRECTORY) != 0) {
+                            val subHost = File(hostDir, "${safeHostName}_${entries.size}")
+                            subHost.mkdirs()
+                            val dirEntry = StagedEntry(
+                                name = name,
+                                isDirectory = true,
+                                parentId = parentId,
+                            )
+                            entries.add(dirEntry)
+                            if (firstClus >= 2) {
+                                walkDir(firstClus, dirEntry.id, subHost)
+                            }
+                        } else {
+                            val outHost = File(hostDir, "${entries.size}_$safeHostName")
+                            outHost.parentFile?.mkdirs()
+                            var remaining = fSize
+                            outHost.outputStream().use { fos ->
+                                if (firstClus >= 2 && remaining > 0L) {
+                                    for (fc in clusterChain(firstClus)) {
+                                        if (remaining <= 0L) break
+                                        raf.seek(dataOffset + (fc.toLong() - 2L) * clusterBytes.toLong())
+                                        var leftInClus = minOf(remaining, clusterBytes.toLong()).toInt()
+                                        while (leftInClus > 0) {
+                                            val chunk = minOf(leftInClus, ioBuf.size)
+                                            val read = raf.read(ioBuf, 0, chunk)
+                                            if (read <= 0) break
+                                            fos.write(ioBuf, 0, read)
+                                            leftInClus -= read
+                                            remaining -= read.toLong()
+                                        }
+                                    }
+                                }
+                            }
+                            entries.add(
+                                StagedEntry(
+                                    name = name,
+                                    isDirectory = false,
+                                    parentId = parentId,
+                                    sourceUri = Uri.fromFile(outHost),
+                                    sizeBytes = outHost.length(),
+                                )
+                            )
+                            extractedFiles++
+                            if (extractedFiles % 8 == 0) {
+                                onProgress("Unpacked $extractedFiles files…", 0.5f)
+                            }
+                        }
+                    }
+                }
+            }
+
+            onProgress("Reading FAT32 directory tree…", 0.1f)
+            walkDir(rootClus.toInt(), null, extractDir)
+            onProgress("Loaded ${entries.count { !it.isDirectory }} files", 1f)
+            return UnpackedImage(
+                sizeMiB = sizeMiB,
+                volumeLabel = volumeLabel,
+                isMbr = isMbr,
+                entries = entries,
+                extractDir = extractDir,
+            )
+        }
+    }
+
+    private fun decodeLfnChunk(entry: ByteArray): String {
+        val bb = ByteBuffer.wrap(entry).order(ByteOrder.LITTLE_ENDIAN)
+        val offsets = intArrayOf(1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
+        val sb = StringBuilder(13)
+        for (o in offsets) {
+            val ch = bb.getShort(o).toInt() and 0xFFFF
+            if (ch == 0x0000 || ch == 0xFFFF) break
+            sb.append(ch.toChar())
+        }
+        return sb.toString()
+    }
+
+    private fun decodeShortName(short11: ByteArray, ntRes: Int): String {
+        var base = String(short11, 0, 8, Charsets.US_ASCII).trimEnd(' ')
+        var ext = String(short11, 8, 3, Charsets.US_ASCII).trimEnd(' ')
+        if ((ntRes and 0x08) != 0) base = base.lowercase(Locale.ROOT)
+        if ((ntRes and 0x10) != 0) ext = ext.lowercase(Locale.ROOT)
+        return if (ext.isEmpty()) base else "$base.$ext"
+    }
 }
