@@ -176,7 +176,7 @@ mod tests {
             Some(expected_sd.as_path())
         );
         assert_eq!(m_profile.bus.sdio.backing_path, m_cli.bus.sdio.backing_path);
-        assert_eq!(m_profile.bus.sdio.image, m_cli.bus.sdio.image);
+        assert_eq!(m_profile.bus.sdio.image_len(), m_cli.bus.sdio.image_len());
 
         if let Some(dir) = cleanup_dir {
             let _ = std::fs::remove_dir_all(dir);

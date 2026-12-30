@@ -2228,3 +2228,156 @@ fn batch1_dsp_write_int_clr_no_double_tx_ack() {
     assert_eq!(bus.read32(0x8B00_0140) & (1 << 15), 0);
     assert_eq!(bus.read32(0x3010_03F8), 0);
 }
+
+#[test]
+fn sdio0_stage2_irq_r1b_sdma_advance_4k_and_streaming_file() {
+    use sc6531e_emu::periph::sdio::{
+        INT_CMD_COMPLETE, INT_XFER_COMPLETE, REG_ARGUMENT, REG_BLK_SIZE_CNT, REG_CAPABILITIES,
+        REG_CLK_RST_CTRL, REG_INT_SIG_EN, REG_INT_STATUS, REG_INT_STATUS_EN, REG_MAX_CURRENT,
+        REG_RESP0, REG_RESP1, REG_RESP2, REG_RESP3, REG_SDMA_ADDR, REG_SLOT_INT_STATUS,
+        REG_XFER_CMD, SDIO0_INTC1_BIT, SW_RST_ALL,
+    };
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "sc6531e_sdio_stage2_{}.img",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut backing = vec![0u8; 16 * 1024];
+    backing[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    backing[4092..4096].copy_from_slice(&0xAABB_CCDDu32.to_le_bytes());
+    std::fs::write(&tmp_path, &backing).expect("create temp sd image");
+
+    let mut bus = Sc6531eBus::new();
+    bus.sdio.log_unhandled = false;
+    bus.sdio
+        .load_image_file(&tmp_path)
+        .expect("open streaming sd image");
+    assert_eq!(bus.sdio.image_len(), (16 * 1024) as u64);
+
+    // Backed capability / max-current registers.
+    bus.write32(mem_map::SDIO0_BASE + REG_CAPABILITIES, 0x0520_32B2);
+    bus.write32(mem_map::SDIO0_BASE + REG_MAX_CURRENT, 0x0000_0040);
+    assert_eq!(bus.read32(mem_map::SDIO0_BASE + REG_CAPABILITIES), 0x0520_32B2);
+    assert_eq!(bus.read32(mem_map::SDIO0_BASE + REG_MAX_CURRENT), 0x0000_0040);
+
+    // IRQ routing to INTC1 bit 8 and SLOT_INT_STATUS bit 0.
+    bus.write32(mem_map::SDIO0_BASE + REG_INT_STATUS_EN, 0xFFFF_FFFF);
+    bus.write32(mem_map::SDIO0_BASE + REG_INT_SIG_EN, 0xFFFF_FFFF);
+    assert_eq!(bus.read32(mem_map::SDIO0_BASE + REG_SLOT_INT_STATUS), 0);
+    assert_eq!(bus.intc1.irq_raw & (1 << SDIO0_INTC1_BIT), 0);
+
+    // SW_RST_CMD | SW_RST_DAT (0x060E_4007) must preserve app_cmd between CMD55 and ACMD41.
+    bus.write32(mem_map::SDIO0_BASE + REG_ARGUMENT, 0);
+    bus.write32(mem_map::SDIO0_BASE + REG_XFER_CMD, 55 << 24);
+    assert_eq!(bus.read32(mem_map::SDIO0_BASE + REG_SLOT_INT_STATUS), 1);
+    assert_ne!(bus.intc1.irq_raw & (1 << SDIO0_INTC1_BIT), 0);
+    bus.write32(mem_map::SDIO0_BASE + REG_INT_STATUS, 0xFFFF_FFFF);
+    assert_eq!(bus.read32(mem_map::SDIO0_BASE + REG_SLOT_INT_STATUS), 0);
+    assert_eq!(bus.intc1.irq_raw & (1 << SDIO0_INTC1_BIT), 0);
+
+    bus.write32(mem_map::SDIO0_BASE + REG_CLK_RST_CTRL, 0x060E_4007);
+    bus.write32(mem_map::SDIO0_BASE + REG_XFER_CMD, 41 << 24);
+    assert_eq!(
+        bus.read32(mem_map::SDIO0_BASE + REG_RESP0),
+        0xC0FF_8000,
+        "SW_RST_CMD|SW_RST_DAT must preserve app_cmd for ACMD41"
+    );
+
+    // SW_RST_ALL clears both app_cmd and INT_STATUS.
+    bus.write32(mem_map::SDIO0_BASE + REG_XFER_CMD, 55 << 24);
+    bus.write32(mem_map::SDIO0_BASE + REG_CLK_RST_CTRL, SW_RST_ALL | 0x0001);
+    assert_eq!(bus.read32(mem_map::SDIO0_BASE + REG_INT_STATUS), 0);
+    assert_eq!(bus.intc1.irq_raw & (1 << SDIO0_INTC1_BIT), 0);
+    bus.write32(mem_map::SDIO0_BASE + REG_XFER_CMD, 41 << 24);
+    assert_ne!(
+        bus.read32(mem_map::SDIO0_BASE + REG_RESP0),
+        0xC0FF_8000,
+        "SW_RST_ALL must clear app_cmd"
+    );
+
+    // CMD2 sets RESP1..3; subsequent non-R2 CMD3 clears stale RESP1..3.
+    bus.write32(mem_map::SDIO0_BASE + REG_XFER_CMD, 2 << 24);
+    assert_eq!(bus.read32(mem_map::SDIO0_BASE + REG_RESP1), 0x454D_5530);
+    assert_ne!(bus.read32(mem_map::SDIO0_BASE + REG_RESP2), 0);
+    assert_ne!(bus.read32(mem_map::SDIO0_BASE + REG_RESP3), 0);
+    bus.write32(mem_map::SDIO0_BASE + REG_XFER_CMD, 3 << 24);
+    assert_eq!(bus.read32(mem_map::SDIO0_BASE + REG_RESP1), 0);
+    assert_eq!(bus.read32(mem_map::SDIO0_BASE + REG_RESP2), 0);
+    assert_eq!(bus.read32(mem_map::SDIO0_BASE + REG_RESP3), 0);
+
+    // R1b commands (CMD7, CMD12, and busy resp-type 0b11 << 16) set XFER_COMPLETE.
+    for cmd in [7 << 24, 12 << 24, (6 << 24) | 0x0003_0000] {
+        bus.write32(mem_map::SDIO0_BASE + REG_INT_STATUS, 0xFFFF_FFFF);
+        bus.write32(mem_map::SDIO0_BASE + REG_XFER_CMD, cmd);
+        let sts = bus.read32(mem_map::SDIO0_BASE + REG_INT_STATUS);
+        assert_eq!(
+            sts & (INT_CMD_COMPLETE | INT_XFER_COMPLETE),
+            INT_CMD_COMPLETE | INT_XFER_COMPLETE,
+            "cmd=0x{cmd:08X} must set CMD_COMPLETE | XFER_COMPLETE"
+        );
+    }
+
+    // 4096-byte block size (bit 15 = 0x8000), SDMA_ADDR advance, BLK_COUNT clear on BLK_CNT_EN.
+    bus.write32(mem_map::SDIO0_BASE + REG_INT_STATUS, 0xFFFF_FFFF);
+    let sdma = mem_map::PSRAM_BASE + 0x5000;
+    bus.write32(mem_map::SDIO0_BASE + REG_SDMA_ADDR, sdma);
+    bus.write32(mem_map::SDIO0_BASE + REG_BLK_SIZE_CNT, (1 << 16) | 0x8000);
+    bus.write32(mem_map::SDIO0_BASE + REG_ARGUMENT, 0);
+    bus.write32(mem_map::SDIO0_BASE + REG_XFER_CMD, (18 << 24) | (1 << 1));
+    assert_eq!(bus.read32(sdma), 0x1122_3344);
+    assert_eq!(bus.read32(sdma + 4092), 0xAABB_CCDD);
+    assert_eq!(bus.read32(mem_map::SDIO0_BASE + REG_SDMA_ADDR), sdma + 4096);
+    assert_eq!(bus.read32(mem_map::SDIO0_BASE + REG_BLK_SIZE_CNT) >> 16, 0);
+
+    // Streaming write persists to disk without loading entire file into RAM.
+    let wbuf = mem_map::PSRAM_BASE + 0x7000;
+    bus.write32(wbuf, 0xDEAD_C0DE);
+    bus.write32(mem_map::SDIO0_BASE + REG_SDMA_ADDR, wbuf);
+    bus.write32(mem_map::SDIO0_BASE + REG_BLK_SIZE_CNT, (1 << 16) | 512);
+    bus.write32(mem_map::SDIO0_BASE + REG_ARGUMENT, 16); // byte offset 8192
+    bus.write32(mem_map::SDIO0_BASE + REG_XFER_CMD, (24 << 24) | (1 << 1));
+    assert_eq!(bus.read32(mem_map::SDIO0_BASE + REG_SDMA_ADDR), wbuf + 512);
+
+    let on_disk = std::fs::read(&tmp_path).expect("read temp sd image");
+    assert_eq!(
+        u32::from_le_bytes([on_disk[8192], on_disk[8193], on_disk[8194], on_disk[8195]]),
+        0xDEAD_C0DE
+    );
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn zipdec_windowed_short_chunk_respects_5a_header_size() {
+    use sc6531e_emu::periph::zip::{INT_DONE, sprd_lzma_header_size};
+
+    let mut hdr = vec![0x5Au8, 0, 0, 0, 1];
+    hdr.extend_from_slice(&4u64.to_le_bytes()); // declared uncompressed length = 4 bytes
+    hdr.extend_from_slice(&[0u8; 6]); // 19 bytes total (passes >= 18 check)
+    assert_eq!(sprd_lzma_header_size(&hdr), Some(4));
+    assert_eq!(sprd_lzma_header_size(&[0x5D; 13]), None);
+    assert_eq!(sprd_lzma_header_size(&[0x5A; 12]), None);
+
+    let mut bus = Sc6531eBus::new();
+    let src_addr = mem_map::PSRAM_BASE + 0x1000;
+    let buf_addr = mem_map::PSRAM_BASE + 0x2000;
+    let dst_addr = mem_map::PSRAM_BASE + 0x4000;
+    for (i, &b) in hdr.iter().enumerate() {
+        bus.write8(src_addr + i as u32, b);
+    }
+
+    // Program windowed ZIPDEC with buf_len = 4096 while header declares only 4 bytes.
+    bus.write32(0x20E0_000C, src_addr);
+    bus.write32(0x20E0_0010, dst_addr);
+    bus.write32(0x20E0_0014, hdr.len() as u32);
+    bus.write32(0x20E0_0018, 4); // dst_len
+    bus.write32(0x20E0_001C, buf_addr);
+    bus.write32(0x20E0_0020, 4096); // buf_len > header size
+    bus.write32(0x20E0_0024, 0); // window_off
+    bus.write32(0x20E0_0000, (1 << 2) | 1); // CTRL_WINDOWED | CTRL_START
+
+    let sts = bus.read32(0x20E0_0008);
+    assert_eq!(sts & INT_DONE, INT_DONE, "short final chunk should complete with INT_DONE");
+    assert_eq!(sts & (1 << 25), 0, "short final chunk must not raise EOF overread error bit 25");
+    assert_eq!(bus.read32(0x20E0_0030), 4, "DEC_LEN should match declared output size");
+}

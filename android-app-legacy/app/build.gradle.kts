@@ -29,6 +29,13 @@ android {
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            // Ensure JAR (v1) signing is enabled for Android 4.4 KitKat (API 19).
+            enableV1Signing = true
+        }
+    }
+
     buildTypes {
         getByName("debug") {
             isDebuggable = true

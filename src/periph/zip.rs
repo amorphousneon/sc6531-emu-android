@@ -171,6 +171,16 @@ impl ZipDec {
 /// Maximum output allocation allowed for a single hardware ZIP decode (16 MiB).
 pub const MAX_ZIP_OUT: usize = 16 * 1024 * 1024;
 
+/// Return the uncompressed size declared in a Spreadtrum `0x5A` LZMA header
+/// (bytes `5..13`, little-endian `u64`), if present and representable as `usize`.
+pub fn sprd_lzma_header_size(chunk: &[u8]) -> Option<usize> {
+    if chunk.len() < 13 || chunk[0] != 0x5A {
+        return None;
+    }
+    let raw = u64::from_le_bytes(chunk[5..13].try_into().ok()?);
+    usize::try_from(raw).ok()
+}
+
 /// Decompress a Spreadtrum SC6531E hardware-ZIP `0x5A` LZMA stream
 /// (13-byte header + range-coded stream without `match_byte` literal tree).
 pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {

@@ -17,5 +17,5 @@ OUT_DIR="${SCRIPT_DIR}/app/src/main/jniLibs"
 
 echo "Building armv7-linux-androideabi for Android API ${NDK_PLATFORM}..."
 cd "${REPO_ROOT}/android"
-cargo ndk -p "${NDK_PLATFORM}" -t armeabi-v7a -o "${OUT_DIR}" build --release
+cargo ndk -t armeabi-v7a --platform "${NDK_PLATFORM}" -o "${OUT_DIR}" build --release
 echo "Built ${OUT_DIR}/armeabi-v7a/libsc6531_android.so"
