@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 6 metallic QFN pins per side (#7B8491), safely inside the 66×66 dp zone (21..87) -->
+    <path
+        android:fillColor="#7B8491"
+        android:pathData="
+            M32.8,24.5H35.2V29.5H32.8Z
+            M40.8,24.5H43.2V29.5H40.8Z
+            M48.8,24.5H51.2V29.5H48.8Z
+            M56.8,24.5H59.2V29.5H56.8Z
+            M64.8,24.5H67.2V29.5H64.8Z
+            M72.8,24.5H75.2V29.5H72.8Z
+            M32.8,78.5H35.2V83.5H32.8Z
+            M40.8,78.5H43.2V83.5H40.8Z
+            M48.8,78.5H51.2V83.5H48.8Z
+            M56.8,78.5H59.2V83.5H56.8Z
+            M64.8,78.5H67.2V83.5H64.8Z
+            M72.8,78.5H75.2V83.5H72.8Z
+            M24.5,32.8H29.5V35.2H24.5Z
+            M24.5,40.8H29.5V43.2H24.5Z
+            M24.5,48.8H29.5V51.2H24.5Z
+            M24.5,56.8H29.5V59.2H24.5Z
+            M24.5,64.8H29.5V67.2H24.5Z
+            M24.5,72.8H29.5V75.2H24.5Z
+            M78.5,32.8H83.5V35.2H78.5Z
+            M78.5,40.8H83.5V43.2H78.5Z
+            M78.5,48.8H83.5V51.2H78.5Z
+            M78.5,56.8H83.5V59.2H78.5Z
+            M78.5,64.8H83.5V67.2H78.5Z
+            M78.5,72.8H83.5V75.2H78.5Z" />
+
+    <!-- Matte-black QFN package body (50×50 dp, subtle 4 dp corner radius) -->
+    <path
+        android:fillColor="#1A1E24"
+        android:strokeColor="#2E3540"
+        android:strokeWidth="1.2"
+        android:pathData="M33,29H75A4,4 0 0,1 79,33V75A4,4 0 0,1 75,79H33A4,4 0 0,1 29,75V33A4,4 0 0,1 33,29Z" />
+
+    <!-- Subtle pin-1 indicator dot in the top-left corner -->
+    <path
+        android:fillColor="#525B69"
+        android:pathData="M35.5,33.7A1.8,1.8 0 1,1 35.49,33.7Z" />
+
+    <!-- Laser-etched "SC6531" vector strokes (#C8D0DA), centered horizontally & vertically -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#C8D0DA"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="
+            M40.95,50.5 L39.9,49.5 L37.6,49.5 L36.55,50.5 L36.55,52.9 L37.6,54.0 L39.9,54.0 L40.95,55.1 L40.95,57.5 L39.9,58.5 L37.6,58.5 L36.55,57.5
+            M47.05,50.8 L45.95,49.5 L43.75,49.5 L42.65,50.8 L42.65,57.2 L43.75,58.5 L45.95,58.5 L47.05,57.2
+            M52.95,50.4 L51.9,49.5 L49.8,49.5 L48.75,50.7 L48.75,57.3 L49.8,58.5 L52.1,58.5 L53.15,57.3 L53.15,55.1 L52.1,54.0 L48.75,54.0
+            M59.05,49.5 L54.85,49.5 L54.85,54.0 L58.15,54.0 L59.25,55.1 L59.25,57.3 L58.15,58.5 L55.9,58.5 L54.85,57.5
+            M60.95,50.5 L62.0,49.5 L64.3,49.5 L65.35,50.5 L65.35,52.9 L64.3,54.0 L62.5,54.0
+            M64.3,54.0 L65.35,55.1 L65.35,57.5 L64.3,58.5 L62.0,58.5 L60.95,57.5
+            M67.7,51.2 L69.4,49.5 L69.4,58.5
+            M67.6,58.5 L71.2,58.5" />
+</vector>
