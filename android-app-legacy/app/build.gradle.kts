@@ -16,16 +16,24 @@ android {
         versionName = "0.1.0-legacy"
 
         ndk {
-            // Currently bundles prebuilt arm64-v8a libsc6531_android.so (NDK 27.2 / API 21+).
-            // Add "armeabi-v7a" once NDK r25c + `rustup target add armv7-linux-androideabi` are installed.
+            // Prebuilt JNI libraries, no external build integration:
+            // - armeabi-v7a: API 19 build (NDK r25c) checked in under this module's jniLibs.
+            // - arm64-v8a: NDK 27.2 / API 21+ prebuilt reused from android-app (see sourceSets below).
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
         }
     }
 
     sourceSets {
         getByName("main") {
-            // Reuse the prebuilt JNI library from android-app without copying or modifying android-app/.
-            jniLibs.srcDirs("../../android-app/app/src/main/jniLibs")
+            // Both paths are resolved relative to this module's project dir
+            // (android-app-legacy/app):
+            // 1. src/main/jniLibs            -> this module's armeabi-v7a library (API 19 build).
+            // 2. ../../android-app/...       -> the modern app's arm64-v8a prebuilt, packaged
+            //                                    directly from android-app without copying or
+            //                                    modifying anything in that module.
+            // Overriding jniLibs.srcDirs replaces the default, so the module's own
+            // src/main/jniLibs must be listed explicitly.
+            jniLibs.srcDirs("src/main/jniLibs", "../../android-app/app/src/main/jniLibs")
         }
     }
 
@@ -39,6 +47,10 @@ android {
     buildTypes {
         getByName("debug") {
             isDebuggable = true
+            // Distinct applicationId (com.amorphn.sc6531emu.legacy.debug) so a debug build
+            // installs alongside the published release without uninstalling it.
+            // The release applicationId and signing stay unchanged.
+            applicationIdSuffix = ".debug"
         }
         create("perf") {
             initWith(getByName("release"))
