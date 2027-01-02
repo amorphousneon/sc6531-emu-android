@@ -7,3 +7,7 @@ android/target/
 android-app/build/
 android-app/app/build/
 android-app/.gradle/
+
+# Legacy Android build artifacts
+android-app-legacy/.gradle/
+android-app-legacy/app/build/
