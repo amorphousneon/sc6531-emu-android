@@ -4,7 +4,7 @@
     "type": "PACKAGED_MANIFESTS",
     "kind": "Directory"
   },
-  "applicationId": "com.sc6531emu.legacy",
+  "applicationId": "com.amorphn.sc6531emu.legacy.debug",
   "variantName": "debug",
   "elements": [
     {

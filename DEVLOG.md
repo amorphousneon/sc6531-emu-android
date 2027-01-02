@@ -624,3 +624,28 @@ Disassembling `0x0827_32A0..0x0827_3354`, `0x0807_522E`/`0x0807_5254`, and the S
 - **3-column handheld landscape UI (`EmulatorScreen.kt`, `MultiTouchKeypad.kt`):** Single compact top row in landscape with inline scrollable control pills to maximize vertical space; **Left column** (`LandscapeLeftPad`): sculpted 3×3 D-pad + Material You `OK` + side-by-side `MENU`/`BACK`; **Center column**: maximum-height aspect-preserved LCD + compact telemetry; **Right column** (`LandscapeRightPad`): `CALL`/`END` side-by-side above an evenly scaled 3×4 numeric grid (`1–9`, `*`, `0`, `#`), respecting `WindowInsets.safeDrawing`.
 - **Dual-zone shared multi-touch (`SharedMultiTouchState`):** Partitioned active-pointer maps per zone (`"landscape_left"` / `"landscape_right"`) feeding one synchronized `heldCodes` map so simultaneous left+right thumb holds work seamlessly and `ACTION_CANCEL` on one side never drops keys held on the opposite side.
 - **Verification:** Both `assembleDebug` and `assemblePerf` built cleanly offline with 0 errors and 0 Kotlin compiler warnings.
+
+### 58. Stage 2 `SDIO0` & Audio Player `ZIPDEC` Sync (`63d821d`)
+- **SDIO0 IRQ & controller fixes (`src/periph/sdio.rs`, `src/bus/sc6531e.rs`):**
+  - Added `SDIO0_INTC1_BIT = 8` (IRQ 40), `Sdio::irq_asserted()`, `Sc6531eBus::sync_sdio_irq()` called after every `0x2070_0000..=0x2070_0FFF` write, `REG_SLOT_INT_STATUS` (`+0x1FC`, bit 0 reflects `irq_asserted()`), and backed `REG_CAPABILITIES` (`+0x40`) / `REG_MAX_CURRENT` (`+0x48`).
+  - Preserved `app_cmd` across `SW_RST_CMD` / `SW_RST_DAT` (only clearing `app_cmd` and `INT_STATUS` on `SW_RST_ALL`), fixing `CMD55` → reset → `ACMD41` on MOCOR.
+  - Cleared stale `RESP1..3` on non-R2 commands, set `INT_XFER_COMPLETE` for R1b (`CMD7`, `CMD12`, or resp type `0b11 << 16`), decoded `REG_BLK_SIZE_CNT` bit 15 (`0x8000`) as 4096 bytes, advanced `REG_SDMA_ADDR` by `xfer_len`, and cleared `BLK_COUNT` when `BLK_CNT_EN` (bit 1) is set.
+  - Switched `load_image_file()` to streaming `File` R/W with read-only fallback (`PermissionDenied` / `ReadOnlyFilesystem`), added `image_len()` and `read_sectors()`, and updated `CMD9` `C_SIZE` to use `image_len()`.
+- **ZIPDEC short final chunk fix (`src/periph/zip.rs`, `src/periph/mod.rs`, `src/bus/sc6531e.rs`):**
+  - Added `sprd_lzma_header_size()` reading the 13-byte `0x5A` header's declared uncompressed size (bytes `5..13`).
+  - Clamped windowed `ZIPDEC` `target_len` to the header size when `0 < sz <= action.buf_len` so short final chunks complete cleanly instead of raising EOF overread error bit 25.
+- **Legacy signing & test update (`android-app-legacy/app/build.gradle.kts`, `src/ui/worker.rs`):** Explicitly enabled `enableV1Signing = true` on `debug` signing config for Android 4.4 KitKat JAR signing; updated worker test to compare `image_len()`.
+- **Verification:** `cargo test --offline` (`139/139`: `57` lib, `16` `armv5te`, `65` `sc6531e_bus` including `sdio0_stage2_irq_r1b_sdma_advance_4k_and_streaming_file` and `zipdec_windowed_short_chunk_respects_5a_header_size`, `1` `single_step`) and `android/Cargo.toml` (`3/3`), `0` warnings. Rebuilt `arm64-v8a` + `armeabi-v7a` `.so` and `perf` APKs for both apps.
+
+### 59. Reproducible Android API 19 / ARMv7 Build Support (PR #1 Integrated Directly)
+- **Root cause fixed:** Prebuilt Rust `armv7-linux-androideabi` `std` references `dl_iterate_phdr` (`UND dl_iterate_phdr`), which does not exist on Android 4.4 (API 19) and prevented `libsc6531_android.so` from loading on KitKat hardware (e.g., HP 7 VoiceTab MT8382).
+- **Build & packaging changes (`android-app-legacy/`, `.gitignore`, `docs/`):**
+  - Integrated PR #1 directly on top of `63d821d`, preserving `enableV1Signing = true` and keeping `src/`, `android/`, and `android-app/` untouched.
+  - Replaced `build-legacy-rust.sh` with direct `cargo --config <offline> -Z build-std=std,panic_unwind -Z build-std-features=panic-unwind build --offline --locked --release` targeting `armv7a-linux-androideabi19-clang` (NDK r25c `25.2.9519653`), 16 KB ELF alignment, and an `llvm-readelf --dyn-syms` post-build guard rejecting undefined `dl_iterate_phdr`.
+  - Added `prepare-api19-vendor.py` (offline combined `rust-src` + `android/Cargo.lock` vendor cache builder with SHA-256 verification and safe extraction).
+  - Updated `android-app-legacy/app/build.gradle.kts` to list both `jniLibs.srcDirs("src/main/jniLibs", "../../android-app/app/src/main/jniLibs")` and added `applicationIdSuffix = ".debug"` to `debug` only (so `com.amorphn.sc6531emu.legacy.debug` coexists with `perf`/`release` at `com.amorphn.sc6531emu.legacy`).
+  - Added independent Gradle `8.9` wrapper (`gradlew`, `gradlew.bat`, `gradle/wrapper/`), `android-app-legacy/README.md`, `docs/android-api19-build.md`, `docs/android-api19-validation.md`, `docs/third-party-notices.md`, and `.gitignore` entries for `android-app-legacy/.gradle/` and `android-app-legacy/app/build/`.
+- **ARMv7 rebuild & verification:**
+  - Rebuilt `android-app-legacy/app/src/main/jniLibs/armeabi-v7a/libsc6531_android.so` cleanly (`1m 30s`) with Rust nightly (`2027-01-01`) + `rust-src` + NDK r25c; passed the `dl_iterate_phdr` absence guard.
+  - SHA-256: `514c855b9e6ab3381e50b5f9eee72ae7aee8f638a21776472a76e66b4f215ef8` (differs from PR #1's recorded `9f4b9453…` due to newer `2027-01-01` nightly vs. `2026-12-30`).
+  - Legacy `gradle assembleDebug assemblePerf --offline` verified `minSdk=19`, `targetSdk=36`, ABIs `arm64-v8a` + `armeabi-v7a`, and `apksigner` **v1 = true, v2 = true** on both APKs.

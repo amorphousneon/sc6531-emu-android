@@ -4,7 +4,7 @@
             "outputFile": "com.sc6531emu.legacy.app-mergeDebugResources-2:/values/values.xml",
             "map": [
                 {
-                    "source": "/home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/res/values/styles.xml",
+                    "source": "/mnt/games/antigravity/sc6531-emu-android/android-app-legacy/app/src/main/res/values/styles.xml",
                     "from": {
                         "startLines": "2",
                         "startColumns": "4",

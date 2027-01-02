@@ -9,7 +9,7 @@ ARM926EJ-S · ARMv5TE + Thumb-1 + VFPv2 · MOCOR / ThreadX · Android (`arm64-v8
 [![Rust](https://img.shields.io/badge/Rust-2024_edition-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Android](https://img.shields.io/badge/Android-API_26--35_%7C_Compose-3DDC84?style=flat-square&logo=android&logoColor=white)](android-app/)
 [![JNI](https://img.shields.io/badge/JNI-zero_extra_crates-4B8BBE?style=flat-square)](android/)
-[![Tests](https://img.shields.io/badge/tests-137_core_%2B_3_jni-2EA44F?style=flat-square)](#testing)
+[![Tests](https://img.shields.io/badge/tests-139_core_%2B_3_jni-2EA44F?style=flat-square)](#testing)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
 
 **[Highlights](#highlights) · [Architecture](#architecture) · [Android App](#android-app) · [Building Android APK](#building-the-android-apk) · [Desktop Build & CLI](#desktop-build--cli) · [Testing](#testing) · [Project Layout](#project-layout)**
@@ -126,6 +126,14 @@ Install without wiping saved profiles, keymaps, or imported ROMs:
 adb install -r android-app/app/build/outputs/apk/perf/app-perf.apk
 ```
 
+## Legacy Android App (`android-app-legacy/`, API 19 / ARMv7)
+
+A standalone pure-Java/XML Views frontend (`com.amorphn.sc6531emu.legacy`, zero Compose/Material 3/AndroidX) targets **Android 4.4 KitKat (API 19)** through **Android 16 (API 36)**, bundling both `armeabi-v7a` (built from source with Rust nightly + `rust-src` + `-Z build-std=std,panic_unwind` + NDK r25c `25.2.9519653` to avoid KitKat's missing `dl_iterate_phdr` symbol) and the reused `arm64-v8a` library from `android-app/`.
+
+- **`debug`** uses `applicationIdSuffix = ".debug"` (`com.amorphn.sc6531emu.legacy.debug`) so it installs alongside **`perf`/`release`** (`com.amorphn.sc6531emu.legacy`), with **v1 + v2** APK signing enabled for KitKat compatibility.
+- Includes an independent Gradle 8.9 wrapper, an offline vendor cache helper (`android-app-legacy/prepare-api19-vendor.py`), and a post-build `llvm-readelf` guard ensuring `dl_iterate_phdr` is absent from `armeabi-v7a/libsc6531_android.so`.
+- See **[`android-app-legacy/README.md`](android-app-legacy/README.md)**, **[`docs/android-api19-build.md`](docs/android-api19-build.md)**, **[`docs/android-api19-validation.md`](docs/android-api19-validation.md)**, and **[`docs/third-party-notices.md`](docs/third-party-notices.md)**.
+
 ## Desktop Build & CLI
 
 The desktop `eframe`/`egui` binary stays intact alongside the Android port:
@@ -150,7 +158,7 @@ Supported CLI flags include `--bin`, `--load-addr`, `--entry`, `--flash`, `--sd`
 ## Testing
 
 ```bash
-# Core + desktop suites (137 tests)
+# Core + desktop suites (139 tests)
 cargo test --offline
 
 # Android JNI crate tests (3 tests)
@@ -161,7 +169,7 @@ cargo test --offline --manifest-path android/Cargo.toml
 | :--- | ---: | :--- |
 | `sc6531e-emu` `lib` | 57 | CPU/cache/VFP helpers, atomic profile persistence + corrupt backup, keymap JSON/TOML/delete-guard, input filters, worker boot/reboot/publish, virtual body, dialogs, SD editor |
 | `armv5te` | 16 | ARMv5TE/Thumb decoding, DSP ops, CP15 MMU/abort semantics, block-cache execution/IRQ/self-mod regressions |
-| `sc6531e_bus` | 63 | Peripherals, LCDC/CAP/`OSD1..3`, dynamic QVGA panel, HW JPEG decode/convert, SFC, SDIO/SDHC/CMD6, keypad queues/IRQs, chip-variant keymaps, reversible `ADI`, timers, AON/DSP handshakes, audit Batch 1 safety/cap regressions |
+| `sc6531e_bus` | 65 | Peripherals, LCDC/CAP/`OSD1..3`, dynamic QVGA panel, HW JPEG decode/convert, SFC, SDIO/SDHC/CMD6/IRQ/R1b/4 KiB/streaming `File`, ZIPDEC `0x5A` short final chunk, keypad queues/IRQs, chip-variant keymaps, reversible `ADI`, timers, AON/DSP handshakes, audit Batch 1 safety/cap regressions |
 | `single_step` | 1 | Optional `SingleStepTests/ARM7TDMI` harness |
 | `sc6531-android` | 3 | Preset & inline JSON/TOML keymap resolution, strict schema rejection + failed-boot guard, session boot/frame-pull/live hot-swap |
 
@@ -188,10 +196,14 @@ sc6531-emu-android/
 │       ├── Fat32Builder.kt      Pure-Kotlin streaming MBR + FAT32 (LFN + 8.3) builder
 │       ├── ModelsAndStore.kt    `@Immutable` models, `ProfileRepository`, SharedPreferences
 │       └── NativeCore.kt        Direct JNI declarations
+├── android-app-legacy/  Pure Java + XML Views app (API 19–36, `armeabi-v7a` + `arm64-v8a`)
+│   ├── prepare-api19-vendor.py  Offline combined `rust-src` + lockfile vendor cache builder
+│   └── build-legacy-rust.sh     Direct Cargo + `-Z build-std` + NDK r25c + `dl_iterate_phdr` guard
+├── docs/             API 19 build guide, validation report, and third-party notices
 └── tests/            ARMv5TE, bus/peripheral, and single-step integration tests
 ```
 
-See **[DEVLOG.md](DEVLOG.md)** for the full chronological engineering log (including all `feat/android` entries `#53`–`#57`) and **[AGENTS.md](AGENTS.md)** for engineering guardrails.
+See **[DEVLOG.md](DEVLOG.md)** for the full chronological engineering log (including all `feat/android` entries `#53`–`#59`) and **[AGENTS.md](AGENTS.md)** for engineering guardrails.
 
 ## Legal and Credits
 

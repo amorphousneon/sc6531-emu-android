@@ -14,6 +14,7 @@ id btn_pause
 id btn_rotate
 id emu_surface
 id keypad_main
+id root_container
 id top_bar
 id tv_status
 id tv_telemetry

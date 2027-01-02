@@ -1,7 +1,7 @@
-com.sc6531emu.legacy.app-pngs-0 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/build/generated/res/pngs/perf
-com.sc6531emu.legacy.app-resValues-1 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/build/generated/res/resValues/perf
-com.sc6531emu.legacy.app-packagePerfResources-2 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/build/intermediates/incremental/perf/packagePerfResources/merged.dir
-com.sc6531emu.legacy.app-packagePerfResources-3 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/build/intermediates/incremental/perf/packagePerfResources/stripped.dir
-com.sc6531emu.legacy.app-perf-4 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/build/intermediates/merged_res/perf/mergePerfResources
-com.sc6531emu.legacy.app-main-5 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/main/res
-com.sc6531emu.legacy.app-perf-6 /home/amorphn/.gemini/antigravity/scratch/sc6531-emu-android/android-app-legacy/app/src/perf/res
+com.sc6531emu.legacy.app-pngs-0 /mnt/games/antigravity/sc6531-emu-android/android-app-legacy/app/build/generated/res/pngs/perf
+com.sc6531emu.legacy.app-resValues-1 /mnt/games/antigravity/sc6531-emu-android/android-app-legacy/app/build/generated/res/resValues/perf
+com.sc6531emu.legacy.app-packagePerfResources-2 /mnt/games/antigravity/sc6531-emu-android/android-app-legacy/app/build/intermediates/incremental/perf/packagePerfResources/merged.dir
+com.sc6531emu.legacy.app-packagePerfResources-3 /mnt/games/antigravity/sc6531-emu-android/android-app-legacy/app/build/intermediates/incremental/perf/packagePerfResources/stripped.dir
+com.sc6531emu.legacy.app-perf-4 /mnt/games/antigravity/sc6531-emu-android/android-app-legacy/app/build/intermediates/merged_res/perf/mergePerfResources
+com.sc6531emu.legacy.app-main-5 /mnt/games/antigravity/sc6531-emu-android/android-app-legacy/app/src/main/res
+com.sc6531emu.legacy.app-perf-6 /mnt/games/antigravity/sc6531-emu-android/android-app-legacy/app/src/perf/res
